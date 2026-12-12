@@ -325,11 +325,127 @@
         <div class="row-head">
           <b>{r.id}</b>
           <span class="badge">{r.strategy}</span>
-          {#if r.display_name}<span class="sub grow">{r.display_name}</span>{/if}
-          <span class="sub num">{r.context_tokens === null ? "—" : r.context_tokens.toLocaleString("en-US")}</span>
+          <span class="sub grow">{r.display_name ?? ""}</span>
+          {#if r.context_tokens !== null}
+            <span class="sub num" title="context tokens">
+              ctx {r.context_tokens.toLocaleString("en-US")}
+            </span>
+          {/if}
         </div>
 
-        <div class="flags">
+        <div class="chain">
+          {#each r.targets as t, i (i)}
+            <div class="link" class:off={!t.enabled}>
+              <div class="link-main">
+                <span class="mark">{i}</span>
+                <label class="switch" title={t.enabled ? "Enabled — uncheck to take it out of service" : "Disabled — check to serve from it again"}>
+                  <input
+                    type="checkbox"
+                    checked={t.enabled}
+                    disabled={busy}
+                    aria-label="Target {i} enabled"
+                    onchange={(e) =>
+                      toggleTarget(
+                        r.id,
+                        i,
+                        (e.currentTarget as HTMLInputElement).checked,
+                        e.currentTarget as HTMLInputElement,
+                      )}
+                  />
+                </label>
+                <span class="mono link-model" title="{t.provider}/{t.model}">{t.provider}/{t.model}</span>
+                {#if t.spec}<span class="badge">{t.spec}</span>{/if}
+                {#if !t.enabled}<span class="badge warn">disabled</span>{/if}
+                {#if i === primaryIndex(r)}<span class="badge">primary</span>{/if}
+                <span class="row-actions">
+                  <button
+                    class="ghost tiny"
+                    onclick={() => moveTarget(r.id, i, i - 1)}
+                    disabled={busy || i === 0}
+                    title="Move this target up"
+                  >
+                    ↑
+                  </button>
+                  <button
+                    class="ghost tiny"
+                    onclick={() => moveTarget(r.id, i, i + 1)}
+                    disabled={busy || i === chainLen(r) - 1}
+                    title="Move this target down"
+                  >
+                    ↓
+                  </button>
+                  <button
+                    class="ghost tiny"
+                    onclick={() => openPeak(r.id, i, t.peak_hours, t.peak_days ?? [...DAYS])}
+                    disabled={busy}
+                    title="Edit this target's peak hours"
+                  >
+                    Peak hours
+                  </button>
+                  <button
+                    class="ghost bad tiny"
+                    onclick={() => removeTarget(r.id, i)}
+                    disabled={busy || chainLen(r) < 2}
+                    title="Remove this target"
+                  >
+                    Remove
+                  </button>
+                </span>
+              </div>
+              {#if t.peak_hours.length > 0}
+                <div class="link-meta">
+                  {#each t.peak_hours as w, j (j)}<span class="badge warn">{w}</span>{/each}
+                </div>
+              {/if}
+            </div>
+            {#if peakFor?.id === r.id && peakFor?.index === i}
+              <div class="edit">
+                <div class="edit-fields">
+                  <label for="pk-{r.id}-{i}">peak hours (UTC)</label>
+                  <input
+                    id="pk-{r.id}-{i}"
+                    bind:value={peakText}
+                    placeholder="01:00-04:00, 06:00-10:00"
+                    disabled={busy}
+                    {...noAutofill}
+                  />
+                </div>
+                <div class="sub">
+                  Comma-separated HH:MM-HH:MM windows in which this target is
+                  pricey; empty means always available. They apply when the
+                  route is peak-aware — the peak-hours checkbox, or the
+                  `peak-hours` strategy — and only on the checked days (UTC).
+                  Unchecked days are never peak, so this target stays free.
+                </div>
+                <div class="edit-fields">
+                  <span>active days (UTC)</span>
+                  <div class="days">
+                    {#each DAYS as d (d)}
+                      <label class="day">
+                        <input
+                          type="checkbox"
+                          checked={peakDays.includes(d)}
+                          disabled={busy}
+                          aria-label="Target {i} {DAY_LABEL[d]}"
+                          onchange={() => (peakDays = toggleDay(peakDays, d))}
+                        />
+                        {DAY_LABEL[d]}
+                      </label>
+                    {/each}
+                  </div>
+                </div>
+                <div class="actions">
+                  <button onclick={submitPeak} disabled={busy}>Save</button>
+                  <button class="ghost" onclick={closePeak} disabled={busy}>Cancel</button>
+                </div>
+              </div>
+            {/if}
+          {/each}
+        </div>
+
+        <!-- The route's two flags and its strategy on one line, below the chain
+             they govern rather than stacked above it. -->
+        <div class="route-controls">
           <label class="switch" title="Sticky per conversation: one conversation keeps hitting the provider's prompt cache. Engages under load-balance with 2+ enabled targets.">
             <input
               type="checkbox"
@@ -367,124 +483,29 @@
             />
             <span class="sub">peak hours</span>
           </label>
-        </div>
-
-        <div class="chain">
-          {#each r.targets as t, i (i)}
-            <div class="link" class:off={!t.enabled}>
-              <span class="mark">{i}</span>
-              <label class="switch" title={t.enabled ? "Enabled — uncheck to take it out of service" : "Disabled — check to serve from it again"}>
-                <input
-                  type="checkbox"
-                  checked={t.enabled}
-                  disabled={busy}
-                  aria-label="Target {i} enabled"
-                  onchange={(e) =>
-                    toggleTarget(
-                      r.id,
-                      i,
-                      (e.currentTarget as HTMLInputElement).checked,
-                      e.currentTarget as HTMLInputElement,
-                    )}
-                />
-              </label>
-              <span class="mono">{t.provider}/{t.model}</span>
-              {#if t.spec}<span class="badge">{t.spec}</span>{/if}
-              {#if !t.enabled}<span class="badge warn">disabled</span>{/if}
-              {#if i === primaryIndex(r)}<span class="badge">primary</span>{/if}
-              {#each t.peak_hours as w, j (j)}<span class="badge warn">{w}</span>{/each}
-              <span class="row-actions">
-                <button
-                  class="ghost tiny"
-                  onclick={() => moveTarget(r.id, i, i - 1)}
-                  disabled={busy || i === 0}
-                  title="Move this target up"
-                >
-                  ↑
-                </button>
-                <button
-                  class="ghost tiny"
-                  onclick={() => moveTarget(r.id, i, i + 1)}
-                  disabled={busy || i === chainLen(r) - 1}
-                  title="Move this target down"
-                >
-                  ↓
-                </button>
-                <button
-                  class="ghost tiny"
-                  onclick={() => openPeak(r.id, i, t.peak_hours, t.peak_days ?? [...DAYS])}
-                  disabled={busy}
-                  title="Edit this target's peak hours"
-                >
-                  Peak hours
-                </button>
-                <button
-                  class="ghost bad tiny"
-                  onclick={() => removeTarget(r.id, i)}
-                  disabled={busy || chainLen(r) < 2}
-                  title="Remove this target"
-                >
-                  Remove
-                </button>
-              </span>
-            </div>
-            {#if peakFor?.id === r.id && peakFor?.index === i}
-              <div class="edit">
-                <div class="edit-fields">
-                  <label for="pk-{r.id}-{i}">peak hours (UTC)</label>
-                  <input
-                    id="pk-{r.id}-{i}"
-                    bind:value={peakText}
-                    placeholder="01:00-04:00, 06:00-10:00"
-                    disabled={busy}
-                    {...noAutofill}
-                  />
-                </div>
-                <div class="sub">
-                  Comma-separated HH:MM-HH:MM windows in which this target is
-                  pricey; empty means always available. They apply when the
-                  route is peak-aware — the peak-hours checkbox, or the
-                  `peak-hours` strategy — and only on the checked days (UTC).
-                  Unchecked days are never peak, so this target stays free.
-                </div>
-                <div class="edit-fields">
-                  <span>active days (UTC)</span>
-                  {#each DAYS as d (d)}
-                    <label class="day">
-                      <input
-                        type="checkbox"
-                        checked={peakDays.includes(d)}
-                        disabled={busy}
-                        aria-label="Target {i} {DAY_LABEL[d]}"
-                        onchange={() => (peakDays = toggleDay(peakDays, d))}
-                      />
-                      {DAY_LABEL[d]}
-                    </label>
-                  {/each}
-                </div>
-                <div class="actions">
-                  <button onclick={submitPeak} disabled={busy}>Save</button>
-                  <button class="ghost" onclick={closePeak} disabled={busy}>Cancel</button>
-                </div>
-              </div>
-            {/if}
-          {/each}
-        </div>
-
-        <div class="edit-fields">
-          <label for="st-{r.id}">strategy</label>
-          <select
-            id="st-{r.id}"
-            value={r.strategy}
-            disabled={busy}
-            onchange={(e) => onStrategy(r.id, (e.currentTarget as HTMLSelectElement).value)}
-          >
-            {#each STRATEGIES as s}
-              <option value={s} disabled={s !== "static" && enabledLen(r) < 2}>
-                {s}{s !== "static" && enabledLen(r) < 2 ? " — needs 2+ enabled targets" : ""}
-              </option>
-            {/each}
-          </select>
+          <span class="grow"></span>
+          <span class="field-inline">
+            <label for="st-{r.id}">strategy</label>
+            <select
+              id="st-{r.id}"
+              value={r.strategy}
+              disabled={busy}
+              onchange={async (e) => {
+                // A refused (or failed) write leaves `r.strategy` unchanged, and
+                // Svelte only re-applies `value={}` when the expression moves —
+                // so put the control back from the view, the same way the
+                // checkbox toggles re-assert themselves.
+                const el = e.currentTarget as HTMLSelectElement;
+                if (!(await onStrategy(r.id, el.value))) el.value = r.strategy;
+              }}
+            >
+              {#each STRATEGIES as s}
+                <option value={s} disabled={s !== "static" && enabledLen(r) < 2}>
+                  {s}{s !== "static" && enabledLen(r) < 2 ? " — needs 2+ enabled targets" : ""}
+                </option>
+              {/each}
+            </select>
+          </span>
         </div>
 
         <div class="actions">
@@ -562,18 +583,20 @@
                 {...noAutofill}
               />
               <span>active days (UTC)</span>
-              {#each DAYS as d (d)}
-                <label class="day">
-                  <input
-                    type="checkbox"
-                    checked={tDays.includes(d)}
-                    disabled={busy}
-                    aria-label="New target {DAY_LABEL[d]}"
-                    onchange={() => (tDays = toggleDay(tDays, d))}
-                  />
-                  {DAY_LABEL[d]}
-                </label>
-              {/each}
+              <div class="days">
+                {#each DAYS as d (d)}
+                  <label class="day">
+                    <input
+                      type="checkbox"
+                      checked={tDays.includes(d)}
+                      disabled={busy}
+                      aria-label="New target {DAY_LABEL[d]}"
+                      onchange={() => (tDays = toggleDay(tDays, d))}
+                    />
+                    {DAY_LABEL[d]}
+                  </label>
+                {/each}
+              </div>
             </div>
             {#if modelFetching[tProvider]}
               <div class="sub">loading models from {tProvider}…</div>

@@ -229,7 +229,25 @@ html[data-os="macos"] .appbar {
   grid-template-columns: 198px minmax(0, 1fr);
 }
 
+.content {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+
+/* Above the scrolling pane, not in it: an update that arrives while the reader
+   is scrolled to the bottom of a long section must still be visible. */
+.noticebar {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 16px 0;
+}
+
 .pane {
+  flex: 1 1 auto;
   min-width: 0;
   min-height: 0;
   overflow: auto;
@@ -292,7 +310,11 @@ html[data-os="macos"] .appbar {
   background: var(--panel-2);
   color: var(--ink);
 }
-.navtab[aria-selected="true"] {
+/* The selected tab keeps its selected look while hovered: the plain hover
+   rule and the generic button hover both outrank a bare attribute selector, so
+   the selected pair is restated with :hover at equal specificity, after it. */
+.navtab[aria-selected="true"],
+.navtab[aria-selected="true"]:hover {
   background: var(--accent-weak);
   color: var(--accent);
   font-weight: 600;
@@ -457,26 +479,60 @@ select:disabled {
   background: var(--panel-2);
 }
 
+/* The seven weekday pickers are one wrapping row, not seven grid cells: inside
+   `.edit-fields` each `<label>` would otherwise take its own cell and stagger
+   into two columns. */
+.days {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
 .day {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  padding: 2px 8px;
+  padding: 3px 9px;
   font-size: 12px;
   color: var(--ink-dim);
   border: 1px solid var(--line);
   border-radius: 999px;
   cursor: pointer;
   user-select: none;
+  transition:
+    background var(--t-fast),
+    border-color var(--t-fast),
+    color var(--t-fast);
 }
 .day:hover {
   background: var(--panel-2);
 }
+.day:has(input:checked) {
+  background: var(--accent-weak);
+  border-color: var(--accent);
+  color: var(--accent);
+}
 
-.flags {
+/* The route-level flags and the strategy, together on one line under the
+   chain rather than stacked as three separate rows. */
+.route-controls {
   display: flex;
   flex-wrap: wrap;
-  gap: 14px;
+  align-items: center;
+  gap: 8px 16px;
+  padding-top: 2px;
+}
+
+.field-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.field-inline > label {
+  color: var(--ink-dim);
+}
+.field-inline select {
+  width: 180px;
 }
 
 .num,
@@ -536,6 +592,21 @@ td.num {
 }
 
 .panel > .pad {
+  padding: 12px 16px;
+}
+
+/* A block that is a direct child of a card still needs the card's inset: the
+   empty list's Add button belongs inside the card, not on its edge. */
+.panel > .actions {
+  margin: 0;
+  padding: 11px 16px 12px;
+}
+.panel > .edit {
+  margin: 10px 16px 14px;
+}
+.panel > .note,
+.panel > .refusal,
+.panel > .sub {
   padding: 12px 16px;
 }
 
@@ -616,16 +687,43 @@ td.num {
   flex-direction: column;
   gap: 2px;
 }
+
+/* One target on the chain, in two deliberate lines: the controls that act on
+   the target stay on its line, and the peak windows — reference, not action —
+   drop below, so a long model id never pushes the buttons into a second row. */
 .link {
   display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-  padding: 5px 8px;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 8px;
   border-radius: var(--r-1);
 }
 .link:hover {
   background: var(--panel-2);
+}
+.link-main {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+.link-model {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.link-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding-left: 68px;
+}
+/* A peak editor opened from a chain row lines up under its target. */
+.chain > .edit {
+  margin-left: 68px;
 }
 /* A disabled target stays on the chain so it can be brought back, but it must
    not read as a candidate. */

@@ -264,14 +264,9 @@
       controls="pane-body"
     />
 
-    <div
-      class="pane"
-      id="pane-body"
-      role="tabpanel"
-      aria-labelledby={showLogs ? "tab-logs" : `tab-${section}`}
-    >
+    <div class="content">
       {#if $lastError || offer || cliNote || updateOffer}
-        <div class="notices">
+        <div class="noticebar">
           {#if $lastError}
             <div class="notice bad">
               <Icon name="alert" />
@@ -328,21 +323,29 @@
         </div>
       {/if}
 
-      <!-- Kept mounted while the logs are showing: the staged session lives
-           here, and unmounting it would throw away an unsaved edit behind the
-           user's back. Logs is the only view that is conditionally mounted. -->
-      <div class="view" hidden={showLogs}>
-        <Settings
-          {section}
-          showNav={false}
-          onDirty={reportDirty}
-          onDoctorCount={reportDoctor}
-        />
-      </div>
+      <div
+        class="pane"
+        id="pane-body"
+        role="tabpanel"
+        aria-labelledby={showLogs ? "tab-logs" : `tab-${section}`}
+      >
+        <!-- Kept mounted while the logs are showing: the staged session lives
+             here, and unmounting it would throw away an unsaved edit behind
+             the user's back. Logs is the only view that is conditionally
+             mounted. -->
+        <div class="view" hidden={showLogs}>
+          <Settings
+            {section}
+            showNav={false}
+            onDirty={reportDirty}
+            onDoctorCount={reportDoctor}
+          />
+        </div>
 
-      {#if showLogs}
-        <div class="view view-fill"><Logs /></div>
-      {/if}
+        {#if showLogs}
+          <div class="view view-fill"><Logs /></div>
+        {/if}
+      </div>
     </div>
   </div>
 </div>

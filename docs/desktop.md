@@ -416,13 +416,15 @@ control's accessible name; there is no UI dependency and no icon font.
 
 On macOS the window uses an **overlay title bar** (`titleBarStyle: "Overlay"` and
 `hiddenTitle: true` in `tauri.conf.json`), so the traffic lights sit inline with the
-app header rather than above it. The header is the drag region
-(`data-tauri-drag-region`); its buttons are not. `core:window:allow-start-dragging`
+app header rather than above it; `trafficLightPosition: { x: 9, y: 28 }` puts them on
+the 52px header's centreline instead of macOS's stock title-bar centre (`x` keeps the
+native left inset). The header is the drag region (`data-tauri-drag-region="deep"`,
+so the pill and brand drag while the buttons do not). `core:window:allow-start-dragging`
 is the one permission `capabilities/default.json` adds beyond `core:default`
-(which already carries `internal_toggle_maximize`, the double-click zoom).
-Both window keys are macOS-only:
-Windows and Linux keep their native frame, and `main.ts` sets a cosmetic `data-os`
-attribute from the user agent so only macOS pads the header left for the lights.
+(which already carries `internal_toggle_maximize`, the double-click zoom). All three
+window keys are macOS-only. Windows and Linux keep their native frame, and `main.ts` sets a
+cosmetic `data-os` attribute from the user agent so only macOS pads the header left
+for the lights.
 
 ### Settings
 
@@ -963,7 +965,7 @@ is built.
 
 - [setup-and-doctor.md](setup-and-doctor.md) — `turnpike config`, the view this
   window consumes, its redaction contract, and `turnpike config-edit`, the writer
-  its Settings tab drives.
+  its Settings pane drives.
 - [gateway.md](gateway.md) — the loopback and `Origin` guards.
 - [secrets.md](secrets.md) — the store whose keys the view reports the *tier* of.
 - [configuration.md](configuration.md) — the config file itself.
