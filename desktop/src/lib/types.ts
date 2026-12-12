@@ -8,6 +8,10 @@ export type Status =
   | { state: "crashed"; code: number | null; restarts: number; in_ms: number }
   | { state: "failed"; reason: string };
 
+/// The five configuration sections the Settings shell can show. `Logs` is not
+/// one of them: it is a view of the running gateway, not of the config document.
+export type SettingsSection = "Overview" | "Providers" | "Search" | "Routes" | "Doctor";
+
 /// Mirrors `desktop/src-tauri/src/settings.rs`. Every value here comes from
 /// `turnpike config --json`, which reports a key's *tier* and never its value.
 export interface KeyView {

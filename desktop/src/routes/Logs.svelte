@@ -1,12 +1,14 @@
 <script lang="ts">
-  import { afterUpdate } from "svelte";
   import { logs } from "../lib/stores";
 
-  let stick = true;
-  let pre: HTMLPreElement | null = null;
+  /// Follow the tail unless the reader has scrolled up to look at something.
+  let stick = $state(true);
+  let pre: HTMLPreElement | null = $state(null);
 
-  // Follow the tail unless the reader has scrolled up to look at something.
-  afterUpdate(() => {
+  $effect(() => {
+    // The read is the subscription: an appended line re-runs this and re-pins
+    // the scroll. The array's value is not otherwise used.
+    void $logs;
     if (stick && pre) pre.scrollTop = pre.scrollHeight;
   });
 
@@ -14,27 +16,34 @@
     if (!pre) return;
     stick = pre.scrollHeight - pre.scrollTop - pre.clientHeight < 24;
   }
+
+  function setFollow(on: boolean) {
+    stick = on;
+    if (on && pre) pre.scrollTop = pre.scrollHeight;
+  }
 </script>
 
-<div class="panel">
+<div class="panel logs-panel">
   <h2>
     Output
     <span class="spacer"></span>
+    <span class="badge">{$logs.length} line{$logs.length === 1 ? "" : "s"}</span>
   </h2>
-  <div class="pad" style="display: flex; gap: 8px; align-items: center">
-    <button on:click={() => logs.set([])} disabled={$logs.length === 0}>
-      Clear
-    </button>
-    <span class="sub">
-      stdout is the gateway's program output; stderr is diagnostics.
-      {$logs.length} line{$logs.length === 1 ? "" : "s"}.
-    </span>
+
+  <div class="logtools">
+    <label class="switch">
+      <input
+        type="checkbox"
+        checked={stick}
+        onchange={(e) => setFollow((e.currentTarget as HTMLInputElement).checked)}
+      />
+      <span class="sub">Follow</span>
+    </label>
+    <span class="sub grow">stdout is the gateway's program output; stderr is diagnostics.</span>
+    <button class="ghost" onclick={() => logs.set([])} disabled={$logs.length === 0}>Clear</button>
   </div>
-  <pre
-    class="logs"
-    bind:this={pre}
-    on:scroll={onScroll}
-    style="max-height: calc(100vh - 260px); overflow: auto; border-top: 1px solid var(--line)">{#if $logs.length === 0}<span
+
+  <pre class="logs" bind:this={pre} onscroll={onScroll}>{#if $logs.length === 0}<span
         class="meta">Nothing yet.</span>{/if}{#each $logs as l, i (i)}<span
         class={l.stream === "stderr" ? "err" : ""}>{l.line}
 </span>{/each}</pre>

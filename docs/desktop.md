@@ -55,7 +55,7 @@ desktop/
   scripts/stage-cli.mjs         # stages the CLI payload the bundle carries
   src/                          # Svelte + TS
     main.ts  App.svelte  app.css
-    lib/{api.ts,types.ts,stores.ts}
+    lib/{Icon.svelte,Nav.svelte,api.ts,types.ts,stores.ts}
     routes/{Settings.svelte,Logs.svelte}
     routes/config/{Providers.svelte,Search.svelte,Routes.svelte,Doctor.svelte,kit.svelte}
   src-tauri/
@@ -397,26 +397,51 @@ download page while Windows keeps auto-update.
 
 ## The settings window
 
-Two tabs. **Settings** is an editor; **Logs** is a reader.
+One window, one rail. The rail lists the five configuration sections — **Overview |
+Providers | Search | Routes | Doctor** — and **Logs**, a reader of the gateway's
+output, as peers: a single level, rather than a tab strip stacked under a tab strip.
+The rail also carries each panel's unsaved dot and Doctor's finding count, so a
+staged edit stays visible from any section — and while the logs are showing, because
+the Settings pane stays mounted behind them rather than being torn down.
+
+### Appearance and window
+
+`app.css` is the design system: one global stylesheet of tokens (light and dark via
+`prefers-color-scheme`), a control vocabulary (28px fields, a switch built on the
+native checkbox — so it keeps `role="checkbox"` and is named by its label, or by
+`aria-label` where it has no visible label — primary / ghost / destructive buttons,
+pill badges) and a card-and-row vocabulary every panel shares.
+Icons are inline SVG (`lib/Icon.svelte`) and `aria-hidden`, so they never join a
+control's accessible name; there is no UI dependency and no icon font.
+
+On macOS the window uses an **overlay title bar** (`titleBarStyle: "Overlay"` and
+`hiddenTitle: true` in `tauri.conf.json`), so the traffic lights sit inline with the
+app header rather than above it. The header is the drag region
+(`data-tauri-drag-region`); its buttons are not. `core:window:allow-start-dragging`
+is the one permission `capabilities/default.json` adds beyond `core:default`
+(which already carries `internal_toggle_maximize`, the double-click zoom).
+Both window keys are macOS-only:
+Windows and Linux keep their native frame, and `main.ts` sets a cosmetic `data-os`
+attribute from the user agent so only macOS pads the header left for the lights.
 
 ### Settings
 
-Five sub-tabs — **Overview | Providers | Search | Routes | Doctor** — under one
-save bar. The tab list and the panel list are deliberately different things: a
-*tab* is what the user navigates, a *panel* is what the session can be dirty in.
-`Overview` is a landing page that owns no edit and `Doctor` is read-only, so
-neither can ever be `touched`, and putting them in the attribution set would give
-the bar's sentence a name it could never honestly print. `TABS` is the five,
-`Settings.svelte`'s `PANELS` is the three.
+The five config sections are the rail's first five. The tab list and the panel list
+are deliberately different things: a *tab* is what the user navigates, a *panel* is
+what the session can be dirty in. `Overview` is a landing page that owns no edit and
+`Doctor` is read-only, so neither can ever be `touched`, and putting them in the
+attribution set would give the bar's sentence a name it could never honestly print.
+`TABS` is the five, `Settings.svelte`'s `PANELS` is the three.
 
-**Overview** is the gateway summary — listen, route count, provider count, search
-on/off, the resolved config path — so the landing tab is a read of the whole
-document rather than a form.
+**Overview** is the gateway summary as stat tiles — listen, route count, provider
+count, search on/off — plus the resolved config path, so the landing section is a
+read of the whole document rather than a form. On a first run the fresh-setup
+walkthrough renders as a numbered checklist above it.
 
-**The save bar and the sub-tab strip are lifted above the tab bodies**, not
-rendered per-tab. The bar is the `save`/`discard` pair plus **Validate**, always
-mounted, so an edit made on Routes is one click from being saved instead of a trip
-back to the landing page.
+**The save bar is a sticky action bar at the bottom of the pane**, not a strip above
+the panels. Save / Discard / Validate are always mounted and pinned in view, so an
+edit made far down Routes is one click from being saved instead of a scroll back to
+the top.
 
 **Nothing is written until Save.** The window holds a *session*, not the file: the
 staged document lives as an opaque TOML string on the Rust side
@@ -468,12 +493,12 @@ name is the level at which the sentence is true.
 The marker is a badge, not a new signal: `.badge.warn` already means "worth a look,
 not an error" everywhere else in this window.
 
-**A panel's heading is only mounted while its own tab is**, so the component also
-puts a dot on the *tab button* of every sub-tab whose name is in `touchedList` (and a
+**A panel's heading is only mounted while its own section is**, so the component also
+puts a dot on the *rail item* of every section whose name is in `touchedList` (and a
 count on Doctor when `checks` has any `fail`/`warn`, off the same `notable` predicate
-the panel's own list uses). Without it a session could be dirty with the tab holding
-the edit showing nothing at all, and a marker that exists only on the tab you are
-already looking at cannot tell you where to look. The dot is `.tabdot`, not a
+the panel's own list uses). Without it a session could be dirty with the section
+holding the edit showing nothing at all, and a marker that exists only on the section
+you are already looking at cannot tell you where to look. The dot is `.tabdot`, not a
 `.dot` — the latter is a global rule for the status pill at a different size, and two
 rules of equal specificity over one class is a coin toss on which stylesheet lands last.
 
@@ -538,9 +563,11 @@ The window has no force-delete the wizard does not have.
 
 ### Logs
 
-The `gateway://log` stream, capped at 500 lines and following the tail unless the
-reader has scrolled up. stderr lines are marked; stdout is the gateway's program
-output and stderr is diagnostics, the same split the CLI keeps.
+The `gateway://log` stream, capped at 500 lines, with a line count in the card
+header and a **Follow** switch that pins the tail. Following is automatic until the
+reader scrolls away from the bottom, which turns it off; stderr lines are marked,
+and stdout is the gateway's program output while stderr is diagnostics — the same
+split the CLI keeps.
 
 ### Why the window does not freeze
 
@@ -878,9 +905,9 @@ shape, the save and discard paths, the Validate verdict (reported from the comma
 cleared by every path that installs a document, and never rendered for a check that
 could not run), and which panel each op is attributed to (including
 the ordering rule: the bar reads `Providers, Routes` off the panel list, never off the
-order the edits arrived in) — plus the sub-tab shell: five tabs in order, Overview
+order the edits arrived in) — plus the section shell: five tabs in order, Overview
 landing first, exactly one panel mounted at a time, the Save bar reachable from every
-tab, and the dot on the *tab button* for a panel holding an edit; `Providers.svelte`'s
+tab, and the dot on the *rail item* for a section holding an edit; `Providers.svelte`'s
 three key homes, the slot each one files under (`provider.<id>`), and the same
 `noAutofill` assertion per text field; and `Search.svelte`'s own — the slot derived
 from the view's provider (so a switch re-points it, and exa's staged key never

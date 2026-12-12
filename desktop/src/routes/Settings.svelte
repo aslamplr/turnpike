@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { onMount, untrack } from "svelte";
   import { get } from "svelte/store";
   import * as api from "../lib/api";
   import { cli } from "../lib/stores";
@@ -9,13 +9,16 @@
     ProviderView,
     SessionPayload,
     SettingsPayload,
+    SettingsSection,
   } from "../lib/types";
+  import Icon from "../lib/Icon.svelte";
+  import Nav from "../lib/Nav.svelte";
   import Doctor from "./config/Doctor.svelte";
   import Providers from "./config/Providers.svelte";
   import Routes from "./config/Routes.svelte";
   import Search from "./config/Search.svelte";
 
-  /// The five sub-tabs, in the order they render.
+  /// The five sections, in the order they render.
   ///
   /// A *tab* list, distinct from `PANELS` below, and the difference is
   /// deliberate. `Overview` is a landing page that owns no edit, and `Doctor` is
@@ -23,8 +26,14 @@
   /// attribution set would give the bar's sentence a name it can never honestly
   /// print. The tabs are what the user navigates; the panels are what the
   /// session can be dirty in.
-  const TABS = ["Overview", "Providers", "Search", "Routes", "Doctor"] as const;
-  type SubTab = (typeof TABS)[number];
+  const TABS: readonly SettingsSection[] = [
+    "Overview",
+    "Providers",
+    "Search",
+    "Routes",
+    "Doctor",
+  ];
+  type SubTab = SettingsSection;
 
   /// The three panels that can hold an edit, in the order they appear on
   /// screen. The heading markers and the bar's sentence both read this list, so
@@ -32,9 +41,41 @@
   const PANELS = ["Providers", "Search", "Routes"] as const;
   type Panel = (typeof PANELS)[number];
 
-  /// Which sub-tab is showing. Shadows nothing — `App.svelte`'s own `tab` lives
-  /// in its component scope.
+  /// The rail's decorative icons, one per section, so the item list is built
+  /// from `TABS` rather than spelling the names a second time.
+  const ICONS: Record<SubTab, string> = {
+    Overview: "home",
+    Providers: "server",
+    Search: "globe",
+    Routes: "route",
+    Doctor: "pulse",
+  };
+  const NAV_ITEMS = TABS.map((t) => ({ id: t, label: t, icon: ICONS[t] }));
+
+  /// `section` is how `App` drives this pane from the app's single rail; when
+  /// the pane is mounted on its own (as its tests do), it owns its tab instead.
+  /// `onDirty` / `onDoctorCount` report upward so the app rail can carry the
+  /// unsaved dot and Doctor's count while the pane is showing.
+  let {
+    section = "Overview",
+    showNav = true,
+    onDirty,
+    onDoctorCount,
+  }: {
+    section?: SubTab;
+    showNav?: boolean;
+    onDirty?: (panels: Panel[]) => void;
+    onDoctorCount?: (n: number) => void;
+  } = $props();
+
+  /// Which section is showing. In embedded mode it follows `section`; standalone
+  /// nothing changes that prop, so the effect runs once and this is free to own
+  /// the selection.
   let tab = $state<SubTab>("Overview");
+
+  $effect(() => {
+    tab = section;
+  });
 
   /// The staged session, and everything the window knows about it.
   ///
@@ -180,14 +221,21 @@
     checks.filter((c) => c.status === "fail" || c.status === "warn").length,
   );
 
-  /// The dot on a sub-tab whose panel is holding an edit.
+  /// Keep the app rail's markers in step with this pane. No-op when the pane is
+  /// mounted on its own, which is why both hooks are optional.
   ///
-  /// The panel's own heading marker only exists while its tab is mounted, so
-  /// without this the session could be dirty with the tab that holds the edit
-  /// showing nothing at all. A `===` against a `Panel` rather than an
-  /// `includes` on a `SubTab`: the two lists differ by `Overview`/`Doctor`, and
-  /// the overlap is exactly the three names that can be dirty.
-  const isDirtyTab = (t: SubTab) => touchedList.some((p) => p === t);
+  /// The callbacks are read through `untrack`: a parent that passes a fresh
+  /// closure on every render would otherwise make the callback identity an
+  /// effect dependency, so setting the parent state it writes would re-run the
+  /// effect and loop. Only the reported value is tracked.
+  $effect(() => {
+    const panels = touchedList;
+    untrack(() => onDirty?.(panels));
+  });
+  $effect(() => {
+    const n = doctorCount;
+    untrack(() => onDoctorCount?.(n));
+  });
 
   /// One place the whole session payload lands, so `view` and `staged_keys`
   /// cannot be updated out of step with each other.
@@ -567,7 +615,12 @@
   {/if}
 
   {#if problem}
-    <div class="panel"><div class="note">{problem}</div></div>
+    <div class="notices">
+      <div class="notice bad">
+        <Icon name="alert" />
+        <div class="msg"><div class="note refusal">{problem}</div></div>
+      </div>
+    </div>
   {/if}
 
   <!-- The answer to an explicit Validate, beside the session it describes.
@@ -588,128 +641,153 @@
        fresh-setup heading renders with no view at all; this is where the
        narrowing that gate gave up is put back, once, for the panel props. -->
   {#if v}
+    <div class="settings">
+      {#if showNav}
+        <Nav
+          items={NAV_ITEMS}
+          active={tab}
+          dirty={touchedList}
+          doctorCount={doctorCount}
+          onSelect={(id) => (tab = id as SubTab)}
+          controls="subtab-body"
+          label="Configuration sections"
+        />
+      {/if}
 
-  <div class="panel">
-    <div class="pad bar">
-      <span class="sub">
-        {status}
-        Nothing is written until you save.
-      </span>
-      <div class="actions">
-        <button onclick={save} disabled={busy || !dirty}>Save</button>
-        <button class="ghost" onclick={discard} disabled={busy || !dirty}>Discard changes</button>
-        <!-- Enabled regardless of `dirty`: asking whether the file on disk
-             would save is a fair question on a fresh, unedited session, and
-             gating it on an edit would hide the one check that reports on a
-             first-run config. -->
-        <button class="ghost" onclick={validate} disabled={busy}>Validate</button>
+      <div class="settings-main">
+        <!-- Embedded, the app's pane is the one true tabpanel; standalone this
+             is it. The id stays either way because the rail's aria-controls
+             points at it. -->
+        <div
+          id="subtab-body"
+          role={showNav ? "tabpanel" : undefined}
+          aria-labelledby={showNav ? `tab-${tab}` : undefined}
+        >
+          {#if tab === "Overview"}
+            <div class="panel">
+              <h2>Gateway</h2>
+              <div class="pad">
+                <div class="stats">
+                  <div class="stat">
+                    <div class="k">listen</div>
+                    <div class="v">{v.listen}</div>
+                  </div>
+                  <div class="stat">
+                    <div class="k">routes</div>
+                    <div class="v">{v.routes.length}</div>
+                  </div>
+                  <div class="stat">
+                    <div class="k">providers</div>
+                    <div class="v">{v.providers.length}</div>
+                  </div>
+                  <div class="stat">
+                    <div class="k">search</div>
+                    <div class="v">{v.search ? v.search.provider : "off"}</div>
+                  </div>
+                </div>
+              </div>
+              <div class="pad sub" style="border-top: 1px solid var(--line)">
+                config <code>{configPath || "…"}</code>
+              </div>
+            </div>
+          {:else if tab === "Providers"}
+            <Providers
+              providers={v.providers as ProviderView[]}
+              {stagedKeys}
+              {busy}
+              changed={touched.includes("Providers")}
+              onAdd={addProvider}
+              onRemove={removeProvider}
+              onSetBaseUrl={setProviderBaseUrl}
+              onSetHeader={setProviderHeader}
+              onRemoveHeader={removeProviderHeader}
+              onKeyEnv={setKeyEnv}
+              onStageKey={stageKey}
+              onUnstageKey={unstageKey}
+              error={null}
+            />
+          {:else if tab === "Search"}
+            <Search
+              search={v.search}
+              {stagedKeys}
+              {busy}
+              changed={touched.includes("Search")}
+              onSearch={setSearch}
+              onAddSearch={addSearch}
+              onRemoveSearch={removeSearch}
+              onStageKey={stageKey}
+              onUnstageKey={unstageKey}
+              error={null}
+            />
+          {:else if tab === "Routes"}
+            <Routes
+              routes={v.routes}
+              providers={v.providers as ProviderView[]}
+              {busy}
+              changed={touched.includes("Routes")}
+              onAdd={(args) => apply("add-route", args, "Routes")}
+              onRemove={(id) => apply("remove-route", { id }, "Routes")}
+              onSetScalar={setRouteScalar}
+              onStrategy={setStrategy}
+              onAddTarget={addTarget}
+              onRemoveTarget={removeTarget}
+              onMoveTarget={moveTarget}
+              onPeakHours={setPeakHours}
+              onSetTargetEnabled={setTargetEnabled}
+              onFetchModels={fetchModels}
+              onSetAffinity={setAffinity}
+              onSetPeakAware={setPeakAware}
+              error={null}
+            />
+          {:else if tab === "Doctor"}
+            <Doctor {checks} path={configPath} {dirty} />
+          {/if}
+        </div>
+
+        <!-- Last in the DOM so `position: sticky; bottom` pins it to the bottom
+             of the app's scroll pane, not to the top of the content. -->
+        <div class="savebar">
+          <span class="sub">
+            {status}
+            Nothing is written until you save.
+          </span>
+          <div class="actions">
+            <button class="primary" onclick={save} disabled={busy || !dirty}>Save</button>
+            <button class="ghost" onclick={discard} disabled={busy || !dirty}>Discard changes</button>
+            <!-- Enabled regardless of `dirty`: asking whether the file on disk
+                 would save is a fair question on a fresh, unedited session, and
+                 gating it on an edit would hide the one check that reports on a
+                 first-run config. -->
+            <button class="ghost" onclick={validate} disabled={busy}>Validate</button>
+          </div>
+        </div>
       </div>
     </div>
-  </div>
-
-  <div class="subtabs" role="tablist" aria-label="Configuration sections">
-    {#each TABS as t (t)}
-      <button
-        class="tab"
-        role="tab"
-        aria-selected={tab === t}
-        aria-controls="subtab-body"
-        onclick={() => (tab = t)}
-      >
-        {t}
-        {#if isDirtyTab(t)}
-          <span class="tabdot" title="unsaved changes"></span>
-        {/if}
-        {#if t === "Doctor" && doctorCount > 0}
-          <span class="badge warn">{doctorCount}</span>
-        {/if}
-      </button>
-    {/each}
-  </div>
-
-  <div id="subtab-body" role="tabpanel">
-    {#if tab === "Overview"}
-      <div class="panel">
-        <h2>Gateway</h2>
-        <div class="pad kv">
-          <span>listen <b>{v.listen}</b></span>
-          <span>routes <b>{v.routes.length}</b></span>
-          <span>providers <b>{v.providers.length}</b></span>
-          <span>search <b>{v.search ? v.search.provider : "off"}</b></span>
-        </div>
-        <div class="pad sub" style="border-top: 1px solid var(--line)">
-          config <code>{configPath || "…"}</code>
-        </div>
-      </div>
-    {:else if tab === "Providers"}
-      <Providers
-        providers={v.providers as ProviderView[]}
-        {stagedKeys}
-        {busy}
-        changed={touched.includes("Providers")}
-        onAdd={addProvider}
-        onRemove={removeProvider}
-        onSetBaseUrl={setProviderBaseUrl}
-        onSetHeader={setProviderHeader}
-        onRemoveHeader={removeProviderHeader}
-        onKeyEnv={setKeyEnv}
-        onStageKey={stageKey}
-        onUnstageKey={unstageKey}
-        error={null}
-      />
-    {:else if tab === "Search"}
-      <Search
-        search={v.search}
-        {stagedKeys}
-        {busy}
-        changed={touched.includes("Search")}
-        onSearch={setSearch}
-        onAddSearch={addSearch}
-        onRemoveSearch={removeSearch}
-        onStageKey={stageKey}
-        onUnstageKey={unstageKey}
-        error={null}
-      />
-    {:else if tab === "Routes"}
-      <Routes
-        routes={v.routes}
-        providers={v.providers as ProviderView[]}
-        {busy}
-        changed={touched.includes("Routes")}
-        onAdd={(args) => apply("add-route", args, "Routes")}
-        onRemove={(id) => apply("remove-route", { id }, "Routes")}
-        onSetScalar={setRouteScalar}
-        onStrategy={setStrategy}
-        onAddTarget={addTarget}
-        onRemoveTarget={removeTarget}
-        onMoveTarget={moveTarget}
-        onPeakHours={setPeakHours}
-        onSetTargetEnabled={setTargetEnabled}
-        onFetchModels={fetchModels}
-        onSetAffinity={setAffinity}
-        onSetPeakAware={setPeakAware}
-        error={null}
-      />
-    {:else if tab === "Doctor"}
-      <Doctor {checks} path={configPath} {dirty} />
-    {/if}
-  </div>
   {/if}
 {/if}
 
 <style>
-  /* The dot is the tab-level twin of a panel's `unsaved` badge: a panel's
-     heading only exists while its own tab is mounted, so without this a
-     session could be dirty with nothing on screen saying where.
+  /* Embedded mode has no rail of its own — the app's rail is the navigation —
+     so the two-column layout collapses to the pane alone. */
+  .settings {
+    display: flex;
+    align-items: flex-start;
+    gap: 14px;
+  }
 
-     Named for the tab rather than `.dot`, which is a global rule for the
-     status pill (`app.css`) at a different size — two rules of equal
-     specificity over one class is a coin toss on which stylesheet lands last. */
-  .tabdot {
-    width: 6px;
-    height: 6px;
-    border-radius: 50%;
-    background: var(--warn);
+  .settings-main {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+
+  /* Standalone (the tests, and any future host without its own rail): the nav
+     is a card beside the pane rather than the window's chrome. */
+  .settings > :global(.rail) {
+    flex: none;
+    width: 188px;
+    border: 1px solid var(--line);
+    border-radius: var(--r-2);
+    background: var(--panel);
   }
 
   /* The fresh-setup walkthrough. Numbered because it *is* a sequence: nothing
@@ -752,6 +830,6 @@
 
   .stepn.done {
     background: var(--ok);
-    color: var(--panel);
+    color: var(--accent-ink);
   }
 </style>

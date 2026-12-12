@@ -2,12 +2,41 @@
   import { onMount } from "svelte";
   import * as api from "./lib/api";
   import { attach, autostart, cli, lastError, status, update } from "./lib/stores";
-  import type { CliStatus, UpdateStatus } from "./lib/types";
+  import type { CliStatus, SettingsSection, UpdateStatus } from "./lib/types";
+  import Icon from "./lib/Icon.svelte";
+  import Nav from "./lib/Nav.svelte";
   import Settings from "./routes/Settings.svelte";
   import Logs from "./routes/Logs.svelte";
 
-  let tab: "settings" | "logs" = "settings";
+  /// The rail. One list, one level: the config sections and the log view are
+  /// peers, so nothing has a tab strip stacked under a tab strip.
+  const NAV = [
+    { id: "Overview", label: "Overview", icon: "home" },
+    { id: "Providers", label: "Providers", icon: "server" },
+    { id: "Search", label: "Search", icon: "globe" },
+    { id: "Routes", label: "Routes", icon: "route" },
+    { id: "Doctor", label: "Doctor", icon: "pulse" },
+    { id: "logs", label: "Logs", icon: "terminal" },
+  ] as const;
+
+  /// The config section last shown. Kept while Logs is selected too, so going
+  /// to the logs and back lands where the user left.
+  let section: SettingsSection = "Overview";
+  let showLogs = false;
   let autostartBox: HTMLInputElement | null = null;
+
+  /// What the embedded Settings pane reports upward, for the rail's markers.
+  /// The pane stays mounted while Logs is showing, so a dot or a count does not
+  /// vanish just because the logs are on screen.
+  let dirtyPanels: string[] = [];
+  let doctorCount = 0;
+
+  // Stable identities: the pane calls these from an effect, so a fresh closure
+  // every render would re-trigger that effect on every pass.
+  const reportDirty = (panels: string[]) => (dirtyPanels = panels);
+  const reportDoctor = (n: number) => (doctorCount = n);
+
+  $: active = showLogs ? "logs" : section;
 
   // Session-only: a dismissal is not a decision never to install, so the next
   // launch offers again.
@@ -15,6 +44,15 @@
   let cliBusy = false;
   let cliNote: string | null = null;
   let updateDismissed = false;
+
+  function go(id: string) {
+    if (id === "logs") {
+      showLogs = true;
+    } else {
+      showLogs = false;
+      section = id as SettingsSection;
+    }
+  }
 
   // Both arrive by event; this only seeds the first paint, for the window
   // between `attach()` and the first event.
@@ -183,94 +221,128 @@
   $: stoppable = running || $status.state === "crashed";
 </script>
 
-<div class="top">
-  <span class="brand">turnpike</span>
-  <span class="pill" title={label($status)}>
-    <span class="dot {tone($status)}"></span>
-    <span>{label($status)}</span>
-  </span>
-  <span class="spacer"></span>
-  <button on:click={api.start} disabled={running}>Start</button>
-  <button on:click={api.stop} disabled={!stoppable}>Stop</button>
-  <button on:click={api.restart} disabled={!running}>Restart</button>
-  <label class="check">
-    <input
-      type="checkbox"
-      checked={$autostart}
-      bind:this={autostartBox}
-      on:change={toggleAutostart}
+<div class="shell">
+  <!-- `deep` so the whole header drags, including the pill's inner spans;
+       buttons and the login switch are interactive elements and still block
+       it (Tauri's drag.js checks the composed path). -->
+  <header class="appbar" data-tauri-drag-region="deep">
+    <span class="brand">turnpike</span>
+    <span class="pill" title={label($status)}>
+      <span class="dot {tone($status)}"></span>
+      <span>{label($status)}</span>
+    </span>
+    <span class="spacer"></span>
+    <div class="appbar-actions">
+      <button on:click={api.start} disabled={running}>
+        <Icon name="play" size={13} />Start
+      </button>
+      <button on:click={api.stop} disabled={!stoppable}>
+        <Icon name="stop" size={13} />Stop
+      </button>
+      <button on:click={api.restart} disabled={!running}>
+        <Icon name="restart" size={13} />Restart
+      </button>
+      <label class="check">
+        <input
+          type="checkbox"
+          checked={$autostart}
+          bind:this={autostartBox}
+          on:change={toggleAutostart}
+        />
+        <span>Start at login</span>
+      </label>
+    </div>
+  </header>
+
+  <div class="main">
+    <Nav
+      items={[...NAV]}
+      active={active}
+      dirty={dirtyPanels}
+      doctorCount={doctorCount}
+      onSelect={go}
+      controls="pane-body"
     />
-    Start at login
-  </label>
-</div>
 
-{#if $lastError}
-  <div class="panel">
-    <div class="pad sub" style="color: var(--bad)">{$lastError}</div>
-  </div>
-{/if}
+    <div
+      class="pane"
+      id="pane-body"
+      role="tabpanel"
+      aria-labelledby={showLogs ? "tab-logs" : `tab-${section}`}
+    >
+      {#if $lastError || offer || cliNote || updateOffer}
+        <div class="notices">
+          {#if $lastError}
+            <div class="notice bad">
+              <Icon name="alert" />
+              <div class="msg">
+                <div class="sub note" style="color: var(--bad)">{$lastError}</div>
+              </div>
+            </div>
+          {/if}
 
-{#if offer}
-  <div class="panel">
-    <div class="pad">
-      <div class="sub">{offer.text}</div>
-      <div class="actions">
-        <button on:click={installCli} disabled={cliBusy}>
-          {cliBusy ? "Installing…" : offer.action}
-        </button>
-        <button on:click={() => (cliDismissed = true)} disabled={cliBusy}>
-          Later
-        </button>
+          {#if offer}
+            <div class="notice">
+              <Icon name="download" />
+              <div class="msg">
+                <div class="sub">{offer.text}</div>
+                <div class="actions">
+                  <button class="primary" on:click={installCli} disabled={cliBusy}>
+                    {cliBusy ? "Installing…" : offer.action}
+                  </button>
+                  <button class="ghost" on:click={() => (cliDismissed = true)} disabled={cliBusy}>
+                    Later
+                  </button>
+                </div>
+              </div>
+            </div>
+          {/if}
+
+          {#if cliNote}
+            <div class="notice ok">
+              <Icon name="check" />
+              <div class="msg"><div class="sub note">{cliNote}</div></div>
+            </div>
+          {/if}
+
+          {#if updateOffer}
+            <div class="notice" class:bad={updateOffer.bad}>
+              <Icon name={updateOffer.bad ? "alert" : "info"} />
+              <div class="msg">
+                <div class="sub note" style={updateOffer.bad ? "color: var(--bad)" : ""}>
+                  {updateOffer.text}
+                </div>
+                <div class="actions">
+                  {#if updateOffer.action}
+                    <button class="primary" on:click={installUpdate}>{updateOffer.action}</button>
+                  {/if}
+                  {#if updateOffer.dismiss}
+                    <button class="ghost" on:click={() => (updateDismissed = true)}>
+                      {updateOffer.dismiss}
+                    </button>
+                  {/if}
+                </div>
+              </div>
+            </div>
+          {/if}
+        </div>
+      {/if}
+
+      <!-- Kept mounted while the logs are showing: the staged session lives
+           here, and unmounting it would throw away an unsaved edit behind the
+           user's back. Logs is the only view that is conditionally mounted. -->
+      <div class="view" hidden={showLogs}>
+        <Settings
+          {section}
+          showNav={false}
+          onDirty={reportDirty}
+          onDoctorCount={reportDoctor}
+        />
       </div>
+
+      {#if showLogs}
+        <div class="view view-fill"><Logs /></div>
+      {/if}
     </div>
   </div>
-{/if}
-
-{#if cliNote}
-  <div class="panel">
-    <div class="pad sub note">{cliNote}</div>
-  </div>
-{/if}
-
-{#if updateOffer}
-  <div class="panel">
-    <div class="pad">
-      <div class="sub note" style={updateOffer.bad ? "color: var(--bad)" : ""}>
-        {updateOffer.text}
-      </div>
-      <div class="actions">
-        {#if updateOffer.action}
-          <button on:click={installUpdate}>{updateOffer.action}</button>
-        {/if}
-        {#if updateOffer.dismiss}
-          <button on:click={() => (updateDismissed = true)}>
-            {updateOffer.dismiss}
-          </button>
-        {/if}
-      </div>
-    </div>
-  </div>
-{/if}
-
-<div class="tabs" role="tablist">
-  <button
-    class="tab"
-    role="tab"
-    aria-selected={tab === "settings"}
-    on:click={() => (tab = "settings")}>Settings</button
-  >
-  <button
-    class="tab"
-    role="tab"
-    aria-selected={tab === "logs"}
-    on:click={() => (tab = "logs")}>Logs</button
-  >
-</div>
-
-<div class="body">
-  {#if tab === "settings"}
-    <Settings />
-  {:else}
-    <Logs />
-  {/if}
 </div>
