@@ -588,20 +588,19 @@ impl StreamConverter {
                 }
                 if let Some(args) = call.pointer("/function/arguments").and_then(Value::as_str) {
                     if !args.is_empty() {
-                        let idx = {
-                            let t = self
-                                .tools
-                                .get_mut(&openai_idx)
-                                .expect("tool state inserted above");
+                        let t = self
+                            .tools
+                            .get_mut(&openai_idx)
+                            .expect("tool state inserted above");
+                        let idx = t.anthropic_index;
+                        // A fragment for a tool block that a text or reasoning
+                        // transition already closed must not emit a delta onto
+                        // the stopped index — deltas target only the open block
+                        // — nor enter the captured args the reviewer sees.
+                        if matches!(self.open_block, Some(OpenBlock::Tool(i)) if i == idx) {
                             if self.capture_tool_uses {
                                 t.args.push_str(args);
                             }
-                            t.anthropic_index
-                        };
-                        // A fragment for a tool block that a text or reasoning
-                        // transition already closed must not emit a delta onto
-                        // the stopped index — deltas target only the open block.
-                        if matches!(self.open_block, Some(OpenBlock::Tool(i)) if i == idx) {
                             events.push(Event {
                                 name: "content_block_delta".into(),
                                 data: json!({
@@ -1104,7 +1103,7 @@ mod tests {
             (json!({"content": "note"}), false),
             (json!({"reasoning_content": "hmm"}), true),
         ] {
-            let mut c = StreamConverter::new("msg_1".into(), "m".into(), 0);
+            let mut c = StreamConverter::new("msg_1".into(), "m".into(), 0).capture_tool_uses(true);
             if think {
                 c = c.with_options(&wants_thinking());
             }
@@ -1133,6 +1132,11 @@ mod tests {
                     .any(|(n, d)| { n == "content_block_delta" && d["index"] == 0 }),
                 "no delta may target the stopped index 0: {bodies:?}"
             );
+            // The late fragment never reached the client, so the reviewer's
+            // captured args must not include it either.
+            let uses = c.emitted_tool_uses();
+            assert_eq!(uses.len(), 1);
+            assert_eq!(uses[0].1["input"], json!({}));
         }
     }
 
