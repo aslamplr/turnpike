@@ -662,7 +662,7 @@ fn default_search_provider() -> String {
 }
 
 fn default_search_loops() -> usize {
-    5
+    10
 }
 
 /// Agentic middleware: turnpike answers Claude's Auto mode review itself.

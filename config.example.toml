@@ -107,10 +107,19 @@ model = "deepseek-v4-flash"
 [search]
 provider = "searxng"
 base_url = "http://127.0.0.1:8080"
-max_loops = 5
+max_loops = 10
 
 # Exa — hosted search API. Needs EXA_API_KEY (or inline api_key = "...").
 # [search]
 # provider = "exa"
 # api_key_env = "EXA_API_KEY"
-# max_loops = 5
+# max_loops = 10
+
+# Auto mode checks: in Auto mode Claude Code asks the provider to review the
+# tool calls before they run. Bridged routes cannot carry that protocol, so
+# set `review_route` to any configured route (Anthropic- or OpenAI-spec) and
+# turnpike answers the review itself. Absent = off (the client falls back to
+# its built-in check, which ends on 2027-02-16).
+# [safeguards]
+# review_route = "claude-sonnet-5"
+# timeout_secs = 30

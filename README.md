@@ -52,8 +52,10 @@ Pin a version with `TURNPIKE_VERSION=v0.1.2`; skip the checksum with
    loopback HTTP server. Client-facing model ids (e.g. `claude-sonnet-5`)
    map onto `provider/model` pairs; the gateway rewrites the `model` JSON
    field, injects the upstream provider's credentials, and streams the
-   response straight back. Like-for-like specs pass through untouched;
-   when the specs don't match, the **bridge** translates (below).
+   response straight back. Like-for-like specs pass through untouched (the
+   one opt-in exception is Auto mode review stamping, when `[safeguards]
+   review_route` is configured); when the specs don't match, the **bridge**
+   translates (below).
 2. **One-command client launchers** — like `ollama launch claude`:
    - `turnpike launch claude-code` finds/installs the `claude` binary and spawns
      it with `ANTHROPIC_BASE_URL` pointed at the gateway and every model tier
@@ -231,7 +233,7 @@ executed server-side:
 [search]
 provider = "searxng"          # or "exa" (needs api_key / api_key_env: EXA_API_KEY)
 base_url = "http://127.0.0.1:8080"   # SearXNG only; keyless
-max_loops = 5                 # max agentic iterations, default 5
+max_loops = 10                # max agentic iterations, default 10
 ```
 
 A runnable local SearXNG setup ships in [searxng/](searxng/) (loopback-only
@@ -293,6 +295,7 @@ src/config.rs                 providers, routes, model resolution (unit-tested)
 src/proxy.rs                  axum server, remap + forwarding, bridge wiring
 src/translate/mod.rs          request/response translation (the bridge)
 src/translate/stream.rs       streaming SSE converter (OpenAI → Anthropic events)
+src/safeguards.rs             Auto mode checks: transcript clipping, classifier request, verdict parsing
 src/search/                   search providers (Exa, SearXNG) behind SearchProvider
 src/secrets/                  encrypted key store: AES-256-GCM, precedence chain
 src/setup/edit.rs             comment-preserving toml_edit mutations

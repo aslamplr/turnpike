@@ -1,7 +1,8 @@
 //! Streaming bridge: OpenAI chat-completions SSE chunks → Anthropic SSE
 //! events. Stateful, mirroring Ollama's `StreamConverter`: block indexing,
-//! thinking→text→tool_use transitions, `input_json_delta` accumulation, and
-//! final usage/stop-reason reporting.
+//! thinking→text→tool_use transitions (a late reasoning span opens a fresh
+//! thinking block; text after a tool call closes the tool block first),
+//! `input_json_delta` accumulation, and final usage/stop-reason reporting.
 
 use std::collections::HashMap;
 
@@ -475,14 +476,18 @@ impl StreamConverter {
         let delta = choice.get("delta").cloned().unwrap_or(Value::Null);
 
         // Reasoning deltas (DeepSeek-style) map to Anthropic thinking blocks —
-        // but only when the client asked for thinking.
+        // but only when the client asked for thinking, and never after a stop
+        // sequence has ended the turn (the upstream kept generating past the
+        // never-forwarded stop).
         if self.thinking_requested {
             if let Some(reasoning) = delta.get("reasoning_content").and_then(Value::as_str) {
-                if !reasoning.is_empty() && !self.finished {
-                    if let Some(OpenBlock::Text(_)) = self.open_block {
-                        self.close_open_block(&mut events);
-                    }
+                if !reasoning.is_empty() && !self.finished && self.stop_override.is_none() {
                     if !matches!(self.open_block, Some(OpenBlock::Thinking(_))) {
+                        // Reasoning that resumes after text or a tool call
+                        // opens a NEW thinking block; whatever block is open
+                        // must be closed first, or two blocks would be open
+                        // at once (Ollama #19110).
+                        self.close_open_block(&mut events);
                         let idx = self.block_index;
                         self.block_index += 1;
                         events.push(Event {
@@ -516,13 +521,18 @@ impl StreamConverter {
         // Text deltas, held back far enough that a stop sequence straddling two
         // deltas is still detected.
         if let Some(text) = delta.get("content").and_then(Value::as_str) {
-            if !text.is_empty() && !self.finished {
+            if !text.is_empty() && !self.finished && self.stop_override.is_none() {
                 self.push_text(text, &mut events);
             }
         }
 
-        // Tool call fragments.
-        if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
+        // Tool call fragments. Like reasoning and text, ignored once a stop
+        // sequence has ended the turn.
+        if let Some(calls) = delta
+            .get("tool_calls")
+            .and_then(Value::as_array)
+            .filter(|_| self.stop_override.is_none())
+        {
             for call in calls {
                 let openai_idx = call.get("index").and_then(Value::as_u64).unwrap_or(0);
                 if !self.tools.contains_key(&openai_idx) {
@@ -588,14 +598,19 @@ impl StreamConverter {
                             }
                             t.anthropic_index
                         };
-                        events.push(Event {
-                            name: "content_block_delta".into(),
-                            data: json!({
-                                "type": "content_block_delta",
-                                "index": idx,
-                                "delta": {"type": "input_json_delta", "partial_json": args},
-                            }),
-                        });
+                        // A fragment for a tool block that a text or reasoning
+                        // transition already closed must not emit a delta onto
+                        // the stopped index — deltas target only the open block.
+                        if matches!(self.open_block, Some(OpenBlock::Tool(i)) if i == idx) {
+                            events.push(Event {
+                                name: "content_block_delta".into(),
+                                data: json!({
+                                    "type": "content_block_delta",
+                                    "index": idx,
+                                    "delta": {"type": "input_json_delta", "partial_json": args},
+                                }),
+                            });
+                        }
                     }
                 }
             }
@@ -607,7 +622,9 @@ impl StreamConverter {
                 return events;
             }
             self.close_open_block(&mut events);
-            let has_tools = !self.tools.is_empty();
+            // A gateway-executed `server_tool_use` is not a client tool the
+            // turn is waiting on — only a client `tool_use` makes it `tool_use`.
+            let has_tools = self.tools.values().any(|t| !t.server);
             // A stop sequence that fired in this same chunk wins over
             // `finish_reason`: `stop` was never forwarded, so the upstream's
             // `"stop"` says nothing about *why* it stopped. Under
@@ -732,9 +749,11 @@ impl StreamConverter {
         let idx = match self.open_block {
             Some(OpenBlock::Text(i)) => i,
             _ => {
-                if matches!(self.open_block, Some(OpenBlock::Thinking(_))) {
-                    self.close_open_block(events);
-                }
+                // Close whatever block is open — a thinking block (its
+                // signature delta rides the stop) or a tool block — before
+                // opening text. Not `close_open_block`: a held-back tail in
+                // `pending_text` belongs to this new text block, after `text`.
+                self.close_block(events);
                 let i = self.block_index;
                 self.block_index += 1;
                 events.push(Event {
@@ -759,7 +778,50 @@ impl StreamConverter {
         });
     }
 
+    /// Flush the held-back text tail as its own complete text block.
+    fn flush_pending_text_block(&mut self, events: &mut Vec<Event>) {
+        if self.pending_text.is_empty() {
+            return;
+        }
+        let text = std::mem::take(&mut self.pending_text);
+        let idx = self.block_index;
+        self.block_index += 1;
+        events.push(Event {
+            name: "content_block_start".into(),
+            data: json!({
+                "type": "content_block_start",
+                "index": idx,
+                "content_block": {"type": "text", "text": ""},
+            }),
+        });
+        events.push(Event {
+            name: "content_block_delta".into(),
+            data: json!({
+                "type": "content_block_delta",
+                "index": idx,
+                "delta": {"type": "text_delta", "text": text},
+            }),
+        });
+        events.push(Event {
+            name: "content_block_stop".into(),
+            data: json!({"type": "content_block_stop", "index": idx}),
+        });
+    }
+
+    /// Close the open block, with its signature and any held-back text tail
+    /// that belongs to it (a text block takes the tail into the closing
+    /// block; held text that never had a text block — a short answer under
+    /// the stop-sequence hold-back, or text held while a reasoning or tool
+    /// block was open — becomes its own complete text block after the stop).
     fn close_open_block(&mut self, events: &mut Vec<Event>) {
+        let was_text = matches!(self.open_block, Some(OpenBlock::Text(_)));
+        self.close_block(events);
+        if !was_text {
+            self.flush_pending_text_block(events);
+        }
+    }
+
+    fn close_block(&mut self, events: &mut Vec<Event>) {
         let Some(block) = self.open_block.take() else {
             return;
         };
@@ -950,6 +1012,131 @@ mod tests {
     }
 
     #[test]
+    fn reasoning_after_text_opens_a_new_thinking_block() {
+        // Ollama #19110: a provider that streams reasoning again after text
+        // must get a fresh thinking block, with the text block closed first.
+        let mut c =
+            StreamConverter::new("msg_1".into(), "m".into(), 0).with_options(&wants_thinking());
+        let mut all = Vec::new();
+        all.extend(c.process(&chunk(json!({"reasoning_content": "first"}), None)));
+        all.extend(c.process(&chunk(json!({"content": "answer"}), None)));
+        all.extend(c.process(&chunk(json!({"reasoning_content": "again"}), None)));
+        all.extend(c.process(&chunk(json!({}), Some("stop"))));
+
+        let bodies = event_bodies(&all);
+        let starts: Vec<usize> = bodies
+            .iter()
+            .enumerate()
+            .filter(|(_, (n, _))| n == "content_block_start")
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(
+            starts.len(),
+            3,
+            "thinking, text, then a second thinking block: {bodies:?}"
+        );
+        assert_eq!(bodies[starts[0]].1["content_block"]["type"], "thinking");
+        assert_eq!(bodies[starts[0]].1["index"], 0);
+        assert_eq!(bodies[starts[1]].1["content_block"]["type"], "text");
+        assert_eq!(bodies[starts[1]].1["index"], 1);
+        assert_eq!(bodies[starts[2]].1["content_block"]["type"], "thinking");
+        assert_eq!(bodies[starts[2]].1["index"], 2);
+        // The text block is closed before the late thinking block opens.
+        let text_stop = bodies
+            .iter()
+            .position(|(n, d)| n == "content_block_stop" && d["index"] == 1)
+            .expect("text block stopped");
+        assert!(
+            text_stop < starts[2],
+            "text block closes before the late thinking block opens"
+        );
+        let late = bodies
+            .iter()
+            .find(|(n, d)| n == "content_block_delta" && d["delta"]["thinking"] == "again")
+            .expect("late thinking_delta emitted");
+        assert_eq!(late.1["index"], 2);
+    }
+
+    #[test]
+    fn reasoning_or_text_after_a_tool_call_closes_the_tool_block_first() {
+        // Ollama #19110: tool_use then reasoning, or text after a tool call —
+        // the tool block is stopped before the next block opens.
+        for (followup, think, block_type) in [
+            (json!({"reasoning_content": "hmm"}), true, "thinking"),
+            (json!({"content": "done"}), false, "text"),
+        ] {
+            let mut c = StreamConverter::new("msg_1".into(), "m".into(), 0);
+            if think {
+                c = c.with_options(&wants_thinking());
+            }
+            let mut all = Vec::new();
+            all.extend(c.process(&chunk(
+                json!({"tool_calls": [{"index": 0, "id": "call_9", "type": "function",
+                    "function": {"name": "Bash", "arguments": "{\"command\":\"ls\"}"}}]}),
+                None,
+            )));
+            all.extend(c.process(&chunk(followup, None)));
+            let bodies = event_bodies(&all);
+            let tool_stop = bodies
+                .iter()
+                .position(|(n, d)| n == "content_block_stop" && d["index"] == 0)
+                .expect("tool block stopped");
+            let next_start = bodies
+                .iter()
+                .position(|(n, d)| {
+                    n == "content_block_start" && d["content_block"]["type"] == block_type
+                })
+                .expect("follow-up block opened");
+            assert!(
+                tool_stop < next_start,
+                "{block_type} block opens after the tool block closes: {bodies:?}"
+            );
+            assert_eq!(bodies[next_start].1["index"], 1);
+        }
+    }
+
+    #[test]
+    fn late_tool_fragments_do_not_target_a_closed_block() {
+        // Content or reasoning closes a tool block; a later argument fragment
+        // for that tool must not emit an `input_json_delta` onto the stopped
+        // block (the API allows deltas only for the open block).
+        for (interrupt, think) in [
+            (json!({"content": "note"}), false),
+            (json!({"reasoning_content": "hmm"}), true),
+        ] {
+            let mut c = StreamConverter::new("msg_1".into(), "m".into(), 0);
+            if think {
+                c = c.with_options(&wants_thinking());
+            }
+            let mut all = Vec::new();
+            all.extend(c.process(&chunk(
+                json!({"tool_calls": [{"index": 0, "id": "call_9", "type": "function",
+                    "function": {"name": "Bash", "arguments": "{\"command\":"}}]}),
+                None,
+            )));
+            // A chunk carrying both the interrupting delta and a fragment for
+            // the (now closed) tool index.
+            let mut mixed = interrupt;
+            mixed["tool_calls"] = json!([{"index": 0, "function": {"arguments": "\"ls\"}"}}]);
+            all.extend(c.process(&chunk(mixed, None)));
+            all.extend(c.process(&chunk(json!({}), Some("stop"))));
+
+            let bodies = event_bodies(&all);
+            let tool_stop = bodies
+                .iter()
+                .position(|(n, d)| n == "content_block_stop" && d["index"] == 0)
+                .expect("tool block stopped");
+            assert!(
+                !bodies
+                    .iter()
+                    .skip(tool_stop + 1)
+                    .any(|(n, d)| { n == "content_block_delta" && d["index"] == 0 }),
+                "no delta may target the stopped index 0: {bodies:?}"
+            );
+        }
+    }
+
+    #[test]
     fn thinking_is_dropped_unless_the_request_asked_for_it() {
         // The upstream returns reasoning_content on essentially every call, so
         // an ungated converter surfaces thinking to a client that never asked —
@@ -974,6 +1161,84 @@ mod tests {
         );
         let (_, start) = event_bodies(&all)[1].clone();
         assert_eq!(start["content_block"]["type"], "text");
+    }
+
+    #[test]
+    fn held_back_text_that_never_opened_a_block_is_still_emitted() {
+        // An answer no longer than the stop-sequence hold-back never opened a
+        // text block; the pending tail must still reach the client at finish.
+        let opts = ResponseOptions {
+            stop_sequences: vec!["BANANA".into()],
+            ..Default::default()
+        };
+        let mut c = StreamConverter::new("msg_1".into(), "m".into(), 0).with_options(&opts);
+        let mut all = Vec::new();
+        all.extend(c.process(&chunk(json!({"content": "hi"}), None)));
+        all.extend(c.process(&chunk(json!({}), Some("stop"))));
+        let text: String = all
+            .iter()
+            .filter(|e| e.name == "content_block_delta")
+            .filter_map(|e| e.data["delta"]["text"].as_str())
+            .collect();
+        assert_eq!(text, "hi");
+        let bodies = event_bodies(&all);
+        assert!(bodies
+            .iter()
+            .any(|(n, d)| n == "content_block_stop" && d["index"] == 0));
+    }
+
+    #[test]
+    fn content_and_reasoning_after_a_stop_sequence_hit_are_ignored() {
+        // `stop` is matched locally and never forwarded, so the upstream keeps
+        // generating past the hit — nothing past it may enter the message.
+        let opts = ResponseOptions {
+            thinking_requested: true,
+            stop_sequences: vec!["BANANA".into()],
+        };
+        let mut c = StreamConverter::new("msg_1".into(), "m".into(), 0).with_options(&opts);
+        let mut all = Vec::new();
+        all.extend(c.process(&chunk(json!({"content": "hello BANANA"}), None)));
+        assert!(c.stopped());
+        all.extend(c.process(&chunk(
+            json!({"content": " leaked", "reasoning_content": "late"}),
+            None,
+        )));
+        let tail = c.finish();
+        let text: String = all
+            .iter()
+            .filter(|e| e.name == "content_block_delta")
+            .filter_map(|e| e.data["delta"]["text"].as_str())
+            .collect();
+        assert_eq!(text, "hello ");
+        assert!(!tail.contains("leaked"), "nothing past the hit: {tail}");
+        let leaked: Vec<String> = all
+            .iter()
+            .map(|e| e.data.to_string())
+            .filter(|s| s.contains("late"))
+            .collect();
+        assert!(leaked.is_empty(), "no post-stop reasoning: {leaked:?}");
+    }
+
+    #[test]
+    fn server_tool_calls_do_not_count_as_client_tools_for_the_stop_reason() {
+        // With server tools configured (the live search loop), a turn whose
+        // only call is a gateway-executed web_search has no client `tool_use`
+        // to run — `finish_reason: "tool_calls"` must not report `tool_use`.
+        let mut c = StreamConverter::new("msg_1".into(), "m".into(), 0)
+            .with_server_tools(vec!["web_search".into()]);
+        let mut all = Vec::new();
+        all.extend(c.process(&chunk(
+            json!({"tool_calls": [{"index": 0, "id": "call_ws", "type": "function",
+                "function": {"name": "web_search", "arguments": "{\"query\":\"x\"}"}}]}),
+            None,
+        )));
+        all.extend(c.process(&chunk(json!({}), Some("tool_calls"))));
+        let (_, delta) = event_bodies(&all)
+            .into_iter()
+            .rev()
+            .find(|(n, _)| n == "message_delta")
+            .unwrap();
+        assert_eq!(delta["delta"]["stop_reason"], "end_turn");
     }
 
     #[test]

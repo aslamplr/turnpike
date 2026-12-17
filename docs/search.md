@@ -169,16 +169,16 @@ and point `[search]` at it (or enable it in `config.toml`):
 [search]
 provider = "searxng"
 base_url = "http://127.0.0.1:8080"
-max_loops = 5
+max_loops = 10
 ```
 
-The active `config.toml` already uses exactly this block.
+`config.example.toml` uses exactly this block.
 
 ## Configuration recap
 
 `[search]` supports `provider` (`"exa"` / `"searxng"` / `"searx"`), optional
 `api_key` / `api_key_env` (Exa only), `base_url` (SearXNG), and `max_loops`
-(default 5). Key resolution is inline-first-then-env, same as providers;
+(default 10). Key resolution is env > store > inline, same as providers;
 unknown provider names disable the middleware with a warning. See
 [configuration.md](configuration.md) for the full table.
 

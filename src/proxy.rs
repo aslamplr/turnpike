@@ -1486,16 +1486,25 @@ async fn bridge(
             && calls.iter().all(|c| {
                 c.pointer("/function/name").and_then(Value::as_str) == Some(TURNPIKE_SEARCH_TOOL)
             });
+        // A length-limited turn's calls were cut off mid-input: a truncated
+        // `web_search` must not be executed; the turn ends as `max_tokens`
+        // (`map_finish` outranks `tool_use`) with the unexecuted call dropped
+        // by the trim below.
+        let truncated = openai_json
+            .pointer("/choices/0/finish_reason")
+            .and_then(Value::as_str)
+            == Some("length");
         tracing::info!(
             iteration,
             tool_calls = calls.len(),
             all_turnpike,
+            truncated,
             usage_in = total_input,
             usage_out = total_output,
             "search loop: upstream responded"
         );
 
-        if !all_turnpike {
+        if !all_turnpike || truncated {
             final_openai = Some(openai_json);
             break;
         }
@@ -1623,31 +1632,38 @@ async fn execute_search_calls(
             .and_then(Value::as_str)
             .unwrap_or("call_search")
             .to_string();
-        let args = call
+        // A length-truncated or garbled call may carry no usable query; never
+        // run a real search on `""` — answer the call with an error result
+        // instead (the block grammar still closes).
+        let query = call
             .pointer("/function/arguments")
             .and_then(Value::as_str)
             .and_then(|s| serde_json::from_str::<Value>(s).ok())
-            .unwrap_or_else(|| json!({}));
-        let query = args
-            .get("query")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
+            .and_then(|v| v.get("query").and_then(Value::as_str).map(String::from))
+            .filter(|q| !q.trim().is_empty());
 
-        let (result_content, trace_blocks) = match search.search(&query).await {
-            Ok(results) => {
-                tracing::info!(
-                    iteration,
-                    %query,
-                    results = results.len(),
-                    "search middleware: executed"
-                );
-                let blocks = search_trace_blocks(&id, &query, &results);
-                (crate::search::format_results(&results), blocks)
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, iteration, %query, "search middleware failed");
-                let blocks = search_trace_error_blocks(&id, &query, &e);
+        let (result_content, trace_blocks) = match query.as_deref() {
+            Some(query) => match search.search(query).await {
+                Ok(results) => {
+                    tracing::info!(
+                        iteration,
+                        %query,
+                        results = results.len(),
+                        "search middleware: executed"
+                    );
+                    let blocks = search_trace_blocks(&id, query, &results);
+                    (crate::search::format_results(&results), blocks)
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, iteration, %query, "search middleware failed");
+                    let blocks = search_trace_error_blocks(&id, query, &e);
+                    (format!("web search failed: {e}"), blocks)
+                }
+            },
+            None => {
+                let e = crate::search::SearchError::Api("search call had no query".into());
+                tracing::warn!(iteration, "search middleware: search call had no query");
+                let blocks = search_trace_error_blocks(&id, "", &e);
                 (format!("web search failed: {e}"), blocks)
             }
         };
@@ -1884,23 +1900,24 @@ async fn search_loop_streaming(
                 break;
             }
 
+            let all_turnpike = !calls.is_empty()
+                && calls.iter().all(|c| {
+                    c.pointer("/function/name").and_then(Value::as_str)
+                        == Some(TURNPIKE_SEARCH_TOOL)
+                });
             // Usage is summed from the raw chunks above, which is the only
             // place `include_usage` reports it per iteration. The client tool
             // calls are read before `end_iteration` clears the converter's
-            // tool map — and only when the reviewer is on, so the default
-            // path pays nothing.
-            let iteration_tools = if safeguards.is_some() {
+            // tool map — and only when the reviewer is on and the iteration
+            // could end the conversation (an all-search iteration has no
+            // client tool calls to judge), so the default path pays nothing.
+            let iteration_tools = if safeguards.is_some() && !all_turnpike {
                 converter.emitted_tool_uses()
             } else {
                 Vec::new()
             };
             let (stop, _usage) = converter.end_iteration();
             final_tools = iteration_tools;
-            let all_turnpike = !calls.is_empty()
-                && calls.iter().all(|c| {
-                    c.pointer("/function/name").and_then(Value::as_str)
-                        == Some(TURNPIKE_SEARCH_TOOL)
-                });
             tracing::info!(
                 iteration,
                 tool_calls = calls.len(),
@@ -1916,6 +1933,34 @@ async fn search_loop_streaming(
                 break;
             }
             if !all_turnpike {
+                final_stop = stop;
+                break;
+            }
+
+            // A length-limited search call was cut off mid-JSON: never run it
+            // as a query. Its `server_tool_use` block is already on the wire,
+            // though, and a dangling one is invalid grammar — close it with an
+            // error result and end the turn at `max_tokens`.
+            if stop.as_deref() == Some("max_tokens") {
+                let e = crate::search::SearchError::Api("tool call truncated".into());
+                for call in &calls {
+                    let id = call
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("call_search");
+                    for block in search_trace_error_blocks(id, "", &e) {
+                        if block.get("type").and_then(Value::as_str)
+                            == Some("web_search_tool_result")
+                        {
+                            for event in converter.emit_block(&block) {
+                                out += &crate::translate::format_sse(&event.name, &event.data);
+                            }
+                        }
+                    }
+                }
+                if !out.is_empty() {
+                    yield Ok::<Bytes, std::io::Error>(Bytes::from(std::mem::take(&mut out)));
+                }
                 final_stop = stop;
                 break;
             }
@@ -4113,6 +4158,37 @@ model = "deepseek-v4-flash"
                 content: format!("About {query}."),
             }])
         }
+    }
+
+    #[tokio::test]
+    async fn search_calls_with_no_query_are_answered_with_an_error_result() {
+        // A length-truncated or garbled call must not run a real search on
+        // `""`; it gets an error result block and a tool message instead.
+        struct CountingSearch(Arc<std::sync::atomic::AtomicUsize>);
+        #[async_trait::async_trait]
+        impl crate::search::SearchProvider for CountingSearch {
+            async fn search(
+                &self,
+                _query: &str,
+            ) -> Result<Vec<crate::search::SearchResult>, crate::search::SearchError> {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(Vec::new())
+            }
+        }
+        let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let search =
+            crate::search::SearchManager::new(Some(Box::new(CountingSearch(runs.clone()))));
+        let call = json!({"id": "call_ws", "type": "function",
+            "function": {"name": "web_search", "arguments": "{\"query\":\"rust la"}});
+        let (trace, messages) = execute_search_calls(&search, &[call], 0).await;
+        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let result = trace
+            .iter()
+            .find(|b| b.get("type").and_then(Value::as_str) == Some("web_search_tool_result"))
+            .expect("error result block emitted");
+        assert_eq!(result["content"]["type"], "web_search_tool_result_error");
+        assert_eq!(messages[0]["role"], "tool");
+        assert_eq!(messages[0]["tool_call_id"], "call_ws");
     }
 
     #[tokio::test]

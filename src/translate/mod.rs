@@ -114,13 +114,22 @@ pub fn request_to_openai(anthropic: &Value, model: &str) -> Result<Value, String
     let mut tools: Vec<Value> = Vec::new();
     if let Some(list) = anthropic.get("tools").and_then(Value::as_array) {
         for t in list {
+            let ttype = t.get("type").and_then(Value::as_str).unwrap_or("");
+            // Server-side tool-search declarations (`tool_search_tool_*`,
+            // Claude Code's deferred tool loading — Ollama #19578) are
+            // executed by the provider, which the bridge cannot do. The
+            // deferred tools themselves are still forwarded with their
+            // schemas (`defer_loading` is ignored below), so skipping the
+            // search declaration loses nothing the model could call.
+            if ttype.starts_with("tool_search_tool") {
+                continue;
+            }
             // Server-side tool declarations (web_search_*) have no
             // input_schema — they were designed to be executed by the
             // provider. The gateway's agentic middleware executes them
             // instead, so they are kept and given a function schema the
             // model can call. turnpike intercepts the resulting tool calls.
             let mut parameters = t.get("input_schema").cloned().unwrap_or(Value::Null);
-            let ttype = t.get("type").and_then(Value::as_str).unwrap_or("");
             if parameters.is_null() && ttype.starts_with("web_search") {
                 parameters = json!({
                     "type": "object",
@@ -150,7 +159,7 @@ pub fn request_to_openai(anthropic: &Value, model: &str) -> Result<Value, String
                 .map(|name| {
                     tools
                         .iter()
-                        .any(|t| t.pointer("/function/name") == Some(&json!(name)))
+                        .any(|t| t.pointer("/function/name").and_then(Value::as_str) == Some(name))
                 });
             let keep = !tools.is_empty() && referenced != Some(false);
             if keep {
@@ -268,10 +277,11 @@ fn translate_message(msg: &Value, out: &mut Vec<Value>) -> Result<(), String> {
                             }
                         }));
                     }
-                    "tool_result" | "web_search_tool_result" => {
+                    "tool_result" | "web_search_tool_result" | "tool_search_tool_result" => {
                         let content = match btype {
                             "tool_result" => tool_result_text(block.get("content")),
-                            _ => web_result_text(block.get("content")),
+                            "web_search_tool_result" => web_result_text(block.get("content")),
+                            _ => tool_search_result_text(block.get("content")),
                         };
                         tool_results.push(json!({
                             "role": "tool",
@@ -374,6 +384,28 @@ fn web_result_text(content: Option<&Value>) -> String {
                     item.get("url").and_then(Value::as_str).unwrap_or("")
                 );
             }
+        }
+    }
+    out
+}
+
+/// A server-side tool-search result (`tool_search_tool_result`): the tools
+/// the search loaded, one `- <name>` line per `tool_reference`. The paired
+/// `server_tool_use` block replays as a `tool_calls` entry, so this
+/// `role: "tool"` message keeps that call from being orphaned upstream.
+fn tool_search_result_text(content: Option<&Value>) -> String {
+    let refs = match content {
+        Some(Value::Array(items)) => Some(items.as_slice()),
+        Some(v) => v
+            .get("tool_references")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice),
+        None => None,
+    };
+    let mut out = String::new();
+    for item in refs.into_iter().flatten() {
+        if let Some(name) = item.get("tool_name").and_then(Value::as_str) {
+            out.push_str(&format!("- {name}\n"));
         }
     }
     out
@@ -605,14 +637,16 @@ fn base64_encode(bytes: &[u8]) -> String {
 }
 
 pub fn map_finish(finish: Option<&str>, has_tools: bool) -> &'static str {
+    // A length-limited turn reports `max_tokens` even when tool calls
+    // streamed: the calls were cut off mid-input, so `tool_use` would tell
+    // the client to run a truncated call (Ollama #20571).
+    if finish == Some("length") {
+        return "max_tokens";
+    }
     if has_tools {
         return "tool_use";
     }
-    match finish {
-        Some("length") => "max_tokens",
-        Some("stop") | None => "end_turn",
-        _ => "end_turn",
-    }
+    "end_turn"
 }
 
 /// Translate an OpenAI error body into the Anthropic error shape.
@@ -713,25 +747,27 @@ mod tests {
         assert_eq!(out["tools"][0]["function"]["parameters"]["type"], "object");
     }
 
+    /// A minimal single-`tool_result` request through `request_to_openai`;
+    /// returns the translated `role: "tool"` message's content.
+    fn tool_content(content: &str) -> String {
+        let req: Value = serde_json::from_str(&format!(
+            r#"{{"model":"m","max_tokens":1,"messages":[
+                 {{"role":"user","content":[
+                   {{"type":"tool_result","tool_use_id":"call_1","content":{content}}}]}}]}}"#
+        ))
+        .unwrap();
+        let out = request_to_openai(&req, "m").unwrap();
+        let msgs = out["messages"].as_array().unwrap();
+        assert_eq!(msgs[0]["role"], "tool");
+        msgs[0]["content"].as_str().unwrap().to_string()
+    }
+
     /// A non-`text` block inside a `tool_result` is reported, not dropped:
     /// Claude Code's Read-on-a-PNG sends `content: [{type:"image",…}]` with no
     /// text block, and the old filter turned that into `""` — telling the model
     /// the tool returned nothing. An empty result must still stay empty.
     #[test]
     fn tool_result_content_marks_non_text_blocks_and_keeps_empty_empty() {
-        fn tool_content(content: &str) -> String {
-            let req: Value = serde_json::from_str(&format!(
-                r#"{{"model":"m","max_tokens":1,"messages":[
-                     {{"role":"user","content":[
-                       {{"type":"tool_result","tool_use_id":"call_1","content":{content}}}]}}]}}"#
-            ))
-            .unwrap();
-            let out = request_to_openai(&req, "m").unwrap();
-            let msgs = out["messages"].as_array().unwrap();
-            assert_eq!(msgs[0]["role"], "tool");
-            msgs[0]["content"].as_str().unwrap().to_string()
-        }
-
         // The captured Claude Code shape: an image and nothing else.
         assert_eq!(
             tool_content(
@@ -748,6 +784,12 @@ mod tests {
         assert_eq!(
             tool_content(r#"[{"type":"document","source":{}}]"#),
             "[document]"
+        );
+        // Deferred tool loading's `tool_reference` block renders its marker
+        // (the tool's definition is already in `tools`).
+        assert_eq!(
+            tool_content(r#"[{"type":"tool_reference","tool_name":"Monitor"}]"#),
+            "[tool_reference]"
         );
         // A genuinely empty result stays empty — no false marker.
         assert_eq!(tool_content("[]"), "");
@@ -821,6 +863,60 @@ mod tests {
         assert_eq!(tools[0]["function"]["name"], "web_search");
         assert_eq!(tools[0]["function"]["parameters"]["required"][0], "query");
         assert_eq!(tools[1]["function"]["name"], "ping");
+    }
+
+    #[test]
+    fn deferred_tool_loading_keeps_tools_and_skips_server_tool_search() {
+        // Ollama #19578: Claude Code's deferred tool loading declares deferred
+        // tools with `defer_loading: true` and may declare a server-side
+        // `tool_search_tool_*` helper. The bridge ignores the flag and
+        // forwards every declared tool (so the model can still call them),
+        // and skips the un-executable server-side search declaration (the
+        // `tool_reference` block marker is covered above).
+        let req: Value = serde_json::from_str(
+            r#"{"model":"m","max_tokens":1,
+                "tools":[
+                    {"name":"Bash","input_schema":{"type":"object"}},
+                    {"name":"Monitor","defer_loading":true,
+                     "input_schema":{"type":"object"}},
+                    {"type":"tool_search_tool_regex_20251119",
+                     "name":"tool_search_tool_regex"}],
+                "messages":[{"role":"user","content":"hi"}]}"#,
+        )
+        .unwrap();
+        let out = request_to_openai(&req, "m").unwrap();
+        let tools = out["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 2, "the tool_search declaration is skipped");
+        assert_eq!(tools[0]["function"]["name"], "Bash");
+        assert_eq!(tools[1]["function"]["name"], "Monitor");
+    }
+
+    #[test]
+    fn server_tool_search_history_keeps_the_paired_result() {
+        // A replayed server-side tool-search turn: `server_tool_use` maps to
+        // a `tool_calls` entry, so its paired `tool_search_tool_result` must
+        // become the `role: "tool"` message — dropped, the call is orphaned
+        // upstream.
+        let req: Value = serde_json::from_str(
+            r#"{"model":"m","max_tokens":1,"messages":[
+                {"role":"assistant","content":[
+                    {"type":"server_tool_use","id":"srvtoolu_1",
+                     "name":"tool_search_tool_regex","input":{"query":"Monitor"}}]},
+                {"role":"user","content":[
+                    {"type":"tool_search_tool_result","tool_use_id":"srvtoolu_1",
+                     "content":{"type":"tool_search_tool_search_result",
+                        "tool_references":[{"type":"tool_reference","tool_name":"Monitor"}]}}]}]}"#,
+        )
+        .unwrap();
+        let out = request_to_openai(&req, "m").unwrap();
+        let msgs = out["messages"].as_array().unwrap();
+        assert_eq!(msgs[0]["tool_calls"][0]["id"], "srvtoolu_1");
+        let tool = msgs
+            .iter()
+            .find(|m| m["role"] == "tool")
+            .expect("tool_search_tool_result translated");
+        assert_eq!(tool["tool_call_id"], "srvtoolu_1");
+        assert_eq!(tool["content"], "- Monitor\n");
     }
 
     #[test]
@@ -950,6 +1046,7 @@ mod tests {
     fn finish_reason_mapping() {
         assert_eq!(map_finish(Some("stop"), false), "end_turn");
         assert_eq!(map_finish(Some("length"), false), "max_tokens");
+        assert_eq!(map_finish(Some("length"), true), "max_tokens");
         assert_eq!(map_finish(Some("stop"), true), "tool_use");
         assert_eq!(map_finish(None, false), "end_turn");
     }
