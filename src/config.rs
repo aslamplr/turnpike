@@ -33,6 +33,12 @@ impl Spec {
             Spec::Openai | Spec::OpenaiCompatible => "openai",
         }
     }
+
+    /// True for `anthropic`-spec providers — the only spec the gateway can
+    /// pass through; every other spec is bridged.
+    pub fn is_anthropic(&self) -> bool {
+        matches!(self, Spec::Anthropic)
+    }
 }
 
 impl fmt::Display for Spec {
@@ -659,6 +665,45 @@ fn default_search_loops() -> usize {
     5
 }
 
+/// Agentic middleware: turnpike answers Claude's Auto mode review itself.
+///
+/// A Claude client in Auto mode asks the *provider* behind the gateway to
+/// review the actions (tool_use blocks) the model proposes and to return
+/// verdicts keyed by tool_use id — `safeguard_results` in the `delta` of the
+/// final `message_delta` (streaming) or at the top level (non-streaming).
+/// Bridged routes cannot relay that protocol (the OpenAI format has no slot
+/// for `safeguards`, and every response field the bridge emits is
+/// synthesized), so with `review_route` set, turnpike answers the review
+/// itself: a classifier call through the named route — the LiteLLM
+/// `safeguards_classifier_model` pattern. Any existing route works, an
+/// OpenAI-spec one included (the classifier request rides the bridge like
+/// any client request), and it may be the session's own route.
+#[derive(Debug, Clone, Deserialize)]
+pub struct SafeguardsCfg {
+    /// The route the classifier call goes through. Absent = feature off, and
+    /// a review ask on a bridged request behaves exactly as before this
+    /// block existed.
+    #[serde(default)]
+    pub review_route: Option<String>,
+    /// Wall-clock cap on one classifier call, in seconds. Blocks stream
+    /// immediately; only the turn-ending `message_delta` waits.
+    #[serde(default = "default_review_timeout")]
+    pub timeout_secs: u64,
+}
+
+impl Default for SafeguardsCfg {
+    fn default() -> Self {
+        Self {
+            review_route: None,
+            timeout_secs: default_review_timeout(),
+        }
+    }
+}
+
+fn default_review_timeout() -> u64 {
+    30
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct Config {
     #[serde(default)]
@@ -674,6 +719,10 @@ pub struct Config {
     pub routes: BTreeMap<String, RouteCfg>,
     #[serde(default)]
     pub search: SearchCfg,
+    /// Claude Auto mode review middleware (`[safeguards]`). Defaulted so its
+    /// absence parses to "off" — the feature is opt-in.
+    #[serde(default)]
+    pub safeguards: SafeguardsCfg,
 }
 
 /// What a request path expects on the wire.
@@ -1095,6 +1144,41 @@ model = "openai/gpt-5"
         let cfg = test_config();
         assert!(cfg.resolve("nope").is_err());
         assert!(cfg.resolve("").is_err());
+    }
+
+    #[test]
+    fn safeguards_block_defaults_to_off() {
+        let cfg = test_config();
+        assert_eq!(cfg.safeguards.review_route, None);
+        assert_eq!(cfg.safeguards.timeout_secs, 30);
+    }
+
+    #[test]
+    fn safeguards_review_route_parses_and_validates() {
+        let raw = r#"
+[server]
+listen = "127.0.0.1:8710"
+
+[providers.zen]
+spec = "anthropic"
+base_url = "https://opencode.ai/zen"
+api_key = "test-key"
+
+[routes."claude-sonnet-5"]
+provider = "zen"
+model = "claude-sonnet-4-5"
+
+[safeguards]
+review_route = "claude-sonnet-5"
+timeout_secs = 12
+"#;
+        let cfg: Config = toml::from_str(raw).unwrap();
+        assert_eq!(
+            cfg.safeguards.review_route.as_deref(),
+            Some("claude-sonnet-5")
+        );
+        assert_eq!(cfg.safeguards.timeout_secs, 12);
+        validate(&cfg).unwrap();
     }
 
     #[test]

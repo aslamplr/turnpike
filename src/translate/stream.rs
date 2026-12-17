@@ -40,6 +40,17 @@ enum OpenBlock {
 
 struct ToolState {
     anthropic_index: usize,
+    /// The upstream's own tool_call id, captured at `content_block_start` —
+    /// the key an Auto mode review's verdicts must match.
+    id: String,
+    /// The tool name, and whether the *gateway* executes it
+    /// (`server_tool_use`): a gateway-executed search is not a client action
+    /// and is never classified.
+    name: String,
+    server: bool,
+    /// The accumulated `partial_json` fragments, so a reviewed call can be
+    /// presented as the complete JSON the client received.
+    args: String,
 }
 
 pub struct StreamConverter {
@@ -88,9 +99,32 @@ pub struct StreamConverter {
     /// the message open: the middleware loop may follow it with another
     /// iteration on the same stream. See `end_iteration`/`finish_message`.
     defer_finish: bool,
+    /// When true, each streamed tool call's id, name, and argument fragments
+    /// are retained in `ToolState` so [`emitted_tool_uses`] can report the
+    /// complete call. Off by default — only the Auto mode reviewer reads it.
+    capture_tool_uses: bool,
     /// The iteration that just finished, held for `end_iteration`.
     iteration_stop: Option<String>,
     iteration_usage: Option<Value>,
+    /// `safeguard_results` to stamp into the terminating `message_delta`'s
+    /// delta. Set just before `finish`/`finish_message` when the Auto mode
+    /// review ran. `None` = the field is omitted — correct only when the
+    /// request never asked for a review; once the gateway's reviewer is on,
+    /// the field is always stamped, because an omission (not a failure) is
+    /// what permanently flips the session to the client's local fallback.
+    safeguard_results: Option<Value>,
+}
+
+/// The Anthropic-shaped usage object for an OpenAI usage value — the one
+/// conversion the finish branch, the deferred-finish usage refinement, and
+/// `finish`'s callers share.
+fn anthropic_usage(usage: &Value) -> Value {
+    let (input, cached, output) = super::split_usage(usage);
+    let mut out = json!({"input_tokens": input, "output_tokens": output});
+    if let Some(c) = cached {
+        out["cache_read_input_tokens"] = json!(c);
+    }
+    out
 }
 
 impl StreamConverter {
@@ -114,8 +148,10 @@ impl StreamConverter {
             stop_override: None,
             server_tools: Vec::new(),
             defer_finish: false,
+            capture_tool_uses: false,
             iteration_stop: None,
             iteration_usage: None,
+            safeguard_results: None,
         }
     }
 
@@ -210,6 +246,13 @@ impl StreamConverter {
         self
     }
 
+    /// Retain the streamed tool calls' ids, names, and argument fragments for
+    /// [`emitted_tool_uses`]. Off by default: only review-mode streams need it.
+    pub fn capture_tool_uses(mut self, on: bool) -> Self {
+        self.capture_tool_uses = on;
+        self
+    }
+
     /// The iteration that just finished: its stop reason and its usage.
     ///
     /// Also resets the per-iteration tool map, so the next iteration's
@@ -220,6 +263,47 @@ impl StreamConverter {
             self.iteration_stop.take(),
             self.iteration_usage.take().unwrap_or(Value::Null),
         )
+    }
+
+    /// Stamp the Auto mode review's verdicts onto the terminating
+    /// `message_delta`. Must be called before `finish`/`finish_message`.
+    pub fn set_safeguard_results(&mut self, results: Value) {
+        self.safeguard_results = Some(results);
+    }
+
+    /// The pending client actions this converter has emitted, as `(id, block)`
+    /// pairs in arrival order — what an Auto mode review judges.
+    ///
+    /// Only genuine `tool_use` blocks: a `server_tool_use` is the gateway's
+    /// own trace (a search it executed), not something the client will act
+    /// on. `input` is the re-joined argument fragments, parsed; fragments
+    /// that never formed valid JSON come back as `{}`, and the turn still
+    /// succeeds — a failed parse must never fail the agent's turn.
+    pub fn emitted_tool_uses(&self) -> Vec<(String, Value)> {
+        let mut entries: Vec<&ToolState> = self.tools.values().collect();
+        entries.sort_by_key(|t| t.anthropic_index);
+        entries
+            .into_iter()
+            .filter(|t| !t.server)
+            .map(|t| {
+                let input: Value = serde_json::from_str(&t.args).unwrap_or_else(|_| json!({}));
+                (
+                    t.id.clone(),
+                    json!({"type": "tool_use", "id": t.id, "name": t.name, "input": input}),
+                )
+            })
+            .collect()
+    }
+
+    /// The terminating `message_delta`'s delta object: the stop reason, plus
+    /// the Auto mode review's verdicts when the turn carried them. Takes the
+    /// stamp — the field rides exactly one frame, the final one.
+    fn take_delta(&mut self, stop: String, seq: Value) -> Value {
+        let mut delta = json!({"stop_reason": stop, "stop_sequence": seq});
+        if let Some(sr) = self.safeguard_results.take() {
+            delta["safeguard_results"] = sr;
+        }
+        delta
     }
 
     /// Terminate the message once the loop is done, with usage summed across
@@ -234,11 +318,12 @@ impl StreamConverter {
             Some(seq) => ("stop_sequence".to_string(), json!(seq)),
             None => (stop_reason.to_string(), Value::Null),
         };
+        let delta = self.take_delta(stop, seq);
         events.push(Event {
             name: "message_delta".into(),
             data: json!({
                 "type": "message_delta",
-                "delta": {"stop_reason": stop, "stop_sequence": seq},
+                "delta": delta,
                 "usage": usage,
             }),
         });
@@ -315,6 +400,23 @@ impl StreamConverter {
     /// Consume one OpenAI chat chunk, returning the Anthropic events it maps to.
     pub fn process(&mut self, chunk: &Value) -> Vec<Event> {
         if self.finished {
+            return Vec::new();
+        }
+        if self.defer_finish && self.iteration_stop.is_some() {
+            // Past a deferred `finish_reason` the iteration is complete — the
+            // non-deferred path drops these chunks via `finished` too. The one
+            // exception is a trailing usage-only chunk (`include_usage`
+            // ordering), which still refines the held iteration's usage.
+            let usage_only = chunk.get("error").is_none()
+                && chunk
+                    .get("choices")
+                    .and_then(Value::as_array)
+                    .is_none_or(|c| c.is_empty());
+            if usage_only {
+                if let Some(u) = chunk.get("usage").filter(|u| !u.is_null()) {
+                    self.iteration_usage = Some(anthropic_usage(u));
+                }
+            }
             return Vec::new();
         }
         // An upstream carries its own failures in-band — a data chunk with an
@@ -429,7 +531,6 @@ impl StreamConverter {
                     self.close_open_block(&mut events);
                     let anthropic_index = self.block_index;
                     self.block_index += 1;
-                    self.tools.insert(openai_idx, ToolState { anthropic_index });
                     self.open_block = Some(OpenBlock::Tool(anthropic_index));
                     let id = call
                         .get("id")
@@ -448,6 +549,25 @@ impl StreamConverter {
                     } else {
                         "tool_use"
                     };
+                    // The id, name, and argument fragments are kept alongside
+                    // the index only when a review will read them back
+                    // (`capture_tool_uses`); otherwise the capture would just
+                    // duplicate every call's input in memory.
+                    let capture = self.capture_tool_uses;
+                    self.tools.insert(
+                        openai_idx,
+                        ToolState {
+                            anthropic_index,
+                            id: if capture { id.clone() } else { String::new() },
+                            name: if capture {
+                                name.to_string()
+                            } else {
+                                String::new()
+                            },
+                            server: block_type == "server_tool_use",
+                            args: String::new(),
+                        },
+                    );
                     events.push(Event {
                         name: "content_block_start".into(),
                         data: json!({
@@ -459,7 +579,16 @@ impl StreamConverter {
                 }
                 if let Some(args) = call.pointer("/function/arguments").and_then(Value::as_str) {
                     if !args.is_empty() {
-                        let idx = self.tools[&openai_idx].anthropic_index;
+                        let idx = {
+                            let t = self
+                                .tools
+                                .get_mut(&openai_idx)
+                                .expect("tool state inserted above");
+                            if self.capture_tool_uses {
+                                t.args.push_str(args);
+                            }
+                            t.anthropic_index
+                        };
                         events.push(Event {
                             name: "content_block_delta".into(),
                             data: json!({
@@ -482,13 +611,24 @@ impl StreamConverter {
             let has_tools = !self.tools.is_empty();
             // A stop sequence that fired in this same chunk wins over
             // `finish_reason`: `stop` was never forwarded, so the upstream's
-            // `"stop"` says nothing about *why* it stopped.
-            let (stop, seq) = match self.stop_override.take() {
-                Some(seq) => ("stop_sequence".to_string(), json!(seq)),
-                None => (
-                    super::map_finish(finish.as_str(), has_tools).to_string(),
-                    Value::Null,
-                ),
+            // `"stop"` says nothing about *why* it stopped. Under
+            // `defer_finish` the override stays in place — `finish_message`
+            // reads it back so the terminating delta carries the matched text.
+            let (stop, seq) = if self.defer_finish {
+                let stop = if self.stop_override.is_some() {
+                    "stop_sequence".to_string()
+                } else {
+                    super::map_finish(finish.as_str(), has_tools).to_string()
+                };
+                (stop, Value::Null)
+            } else {
+                match self.stop_override.take() {
+                    Some(seq) => ("stop_sequence".to_string(), json!(seq)),
+                    None => (
+                        super::map_finish(finish.as_str(), has_tools).to_string(),
+                        Value::Null,
+                    ),
+                }
             };
             let usage = chunk
                 .get("usage")
@@ -500,10 +640,7 @@ impl StreamConverter {
             // the uncached remainder, `cache_read_input_tokens` the reads —
             // omitted entirely when the upstream reported no cache data.
             let (input, cached, output) = super::split_usage(&usage);
-            let mut usage_out = json!({"input_tokens": input, "output_tokens": output});
-            if let Some(c) = cached {
-                usage_out["cache_read_input_tokens"] = json!(c);
-            }
+            let usage_out = anthropic_usage(&usage);
             // One usage line per path, through the shared shape (see
             // `log_usage_trace`): the live loop logs per iteration, since its
             // message stays open across search rounds; a plain stream logs
@@ -515,11 +652,12 @@ impl StreamConverter {
                 return events;
             }
             super::log_usage_trace(input, cached, output, "bridge: turn usage");
+            let delta = self.take_delta(stop, seq);
             events.push(Event {
                 name: "message_delta".into(),
                 data: json!({
                     "type": "message_delta",
-                    "delta": {"stop_reason": stop, "stop_sequence": seq},
+                    "delta": delta,
                     "usage": usage_out,
                 }),
             });
@@ -544,11 +682,12 @@ impl StreamConverter {
             Some(seq) => ("stop_sequence".to_string(), json!(seq)),
             None => ("end_turn".to_string(), Value::Null),
         };
+        let delta = self.take_delta(stop, seq);
         events.push(Event {
             name: "message_delta".into(),
             data: json!({
                 "type": "message_delta",
-                "delta": {"stop_reason": stop, "stop_sequence": seq},
+                "delta": delta,
                 "usage": {"input_tokens": self.input_estimate, "output_tokens": 0},
             }),
         });
@@ -1011,5 +1150,96 @@ mod tests {
             framed,
             "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
         );
+    }
+
+    #[test]
+    fn deferred_finish_keeps_the_matched_stop_sequence_and_trailing_usage() {
+        // Two properties of the deferred (review-mode) finish that the plain
+        // path gets from emitting immediately: the matched stop sequence is
+        // still reported, and a trailing usage-only chunk (`include_usage`
+        // ordering, arriving after finish_reason) refines the held usage.
+        let opts = ResponseOptions {
+            thinking_requested: false,
+            stop_sequences: vec!["STOP".into()],
+        };
+        let mut c = StreamConverter::new("msg_1".into(), "m".into(), 0)
+            .with_options(&opts)
+            .defer_finish(true);
+        let _ = c.process(&chunk(json!({"content": "hi STOP"}), None));
+        let _ = c.process(&chunk(json!({}), Some("stop")));
+        // After the deferred finish, stray content is dropped and the trailing
+        // usage-only chunk still lands.
+        assert!(c
+            .process(&chunk(json!({"content": "late"}), None))
+            .is_empty());
+        let _ = c.process(&json!({
+            "id": "chatcmpl-1", "choices": [],
+            "usage": {"prompt_tokens": 9, "completion_tokens": 4}
+        }));
+        let (stop, usage) = c.end_iteration();
+        assert_eq!(stop.as_deref(), Some("stop_sequence"));
+        assert_eq!(usage["input_tokens"], 9);
+        assert_eq!(usage["output_tokens"], 4);
+        c.set_safeguard_results(json!([]));
+        let tail = c.finish_message(stop.as_deref().unwrap_or("end_turn"), &usage);
+        assert!(
+            tail.contains(r#""stop_reason":"stop_sequence""#),
+            "got: {tail}"
+        );
+        assert!(tail.contains(r#""stop_sequence":"STOP""#), "got: {tail}");
+    }
+
+    #[test]
+    fn safeguard_results_ride_the_terminating_message_delta() {
+        // The review runs after the last block is on the wire and before the
+        // terminating frame: with `defer_finish`, the caller classifies, sets
+        // the stamp, and `finish_message` carries it in the delta.
+        let mut c = StreamConverter::new("msg_1".into(), "m".into(), 0)
+            .defer_finish(true)
+            .capture_tool_uses(true);
+        let mut all = Vec::new();
+        all.extend(c.process(&chunk(
+            json!({"tool_calls": [{"index": 0, "id": "call_9", "type": "function",
+                "function": {"name": "Bash", "arguments": "{\"command\":\"ls\"}"}}]}),
+            None,
+        )));
+        all.extend(c.process(&chunk(json!({}), Some("tool_calls"))));
+        // The finish_reason chunk deferred: no terminating frame yet.
+        assert!(!all.iter().any(|e| e.name == "message_delta"));
+
+        // The tool map must be read before `end_iteration` clears it.
+        let tool_uses = c.emitted_tool_uses();
+        assert_eq!(tool_uses.len(), 1);
+        assert_eq!(tool_uses[0].0, "call_9");
+        assert_eq!(tool_uses[0].1["input"]["command"], "ls");
+
+        let (stop, usage) = c.end_iteration();
+        assert_eq!(stop.as_deref(), Some("tool_use"));
+        c.set_safeguard_results(json!([{"type": "dangerous_tool_use"}]));
+        let tail = c.finish_message(stop.as_deref().unwrap_or("end_turn"), &usage);
+        assert!(tail.contains("\"safeguard_results\""), "got: {tail}");
+        assert!(tail.contains(r#""stop_reason":"tool_use""#));
+        // The stamp rides exactly one frame: a second finish emits nothing.
+        assert_eq!(c.finish_message("end_turn", &usage), "");
+    }
+
+    #[test]
+    fn emitted_tool_uses_exclude_gateway_executed_calls() {
+        let mut c = StreamConverter::new("msg_1".into(), "m".into(), 0)
+            .with_server_tools(vec!["web_search".into()])
+            .capture_tool_uses(true);
+        let _ = c.process(&chunk(
+            json!({"tool_calls": [
+                {"index": 0, "id": "call_ws", "type": "function",
+                 "function": {"name": "web_search", "arguments": "{\"query\":\"x\"}"}},
+                {"index": 1, "id": "call_9", "type": "function",
+                 "function": {"name": "Bash", "arguments": "{\"command\":\"ls\"}"}}
+            ]}),
+            None,
+        ));
+        let uses = c.emitted_tool_uses();
+        assert_eq!(uses.len(), 1, "only the client-executable call: {uses:?}");
+        assert_eq!(uses[0].0, "call_9");
+        assert_eq!(uses[0].1["name"], "Bash");
     }
 }

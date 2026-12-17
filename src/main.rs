@@ -12,6 +12,7 @@ mod doctor;
 mod launch;
 mod models;
 mod proxy;
+mod safeguards;
 mod search;
 mod secrets;
 mod setup;

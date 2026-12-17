@@ -476,7 +476,7 @@ pub struct DoctorOptions {
 /// build), and the constant is the thing it asserts against. `cargo build` sees
 /// no reader; the test profile does.
 #[allow(dead_code)]
-pub const CHECK_IDS: [&str; 30] = [
+pub const CHECK_IDS: [&str; 31] = [
     "config-found",
     "config-parse",
     "validate",
@@ -501,6 +501,7 @@ pub const CHECK_IDS: [&str; 30] = [
     "routes-affinity-shape",
     "routes-peak-hours",
     "base-url-shape",
+    "safeguards-review",
     "config-perms",
     "backups",
     "launchers",
@@ -1027,6 +1028,7 @@ fn shape_checks(ctx: &Ctx) -> Vec<Check> {
             "routes-affinity-shape",
             "routes-peak-hours",
             "base-url-shape",
+            "safeguards-review",
         ] {
             checks.push(Check::skip(id, "skipped — the config did not parse"));
         }
@@ -1156,6 +1158,8 @@ fn shape_checks(ctx: &Ctx) -> Vec<Check> {
         );
     }
 
+    checks.push(safeguards_review_check(cfg));
+
     let has_inline = cfg.providers.values().any(|p| {
         p.api_key
             .as_deref()
@@ -1235,6 +1239,74 @@ fn search_check(cfg: &Config) -> Check {
             "see docs/configuration.md's [search] section",
         )
         .with_detail(problems.join("\n"))
+    }
+}
+
+/// `[safeguards]` config: a bridged route cannot carry the client's Auto mode
+/// review to its provider (the OpenAI format has no `safeguards` slot and the
+/// bridge synthesizes every response field), so without a review route those
+/// sessions fall back to Claude Code's built-in check — which ends in 2027.
+/// A lint, not a failure: the gateway serves the config either way.
+fn safeguards_review_check(cfg: &Config) -> Check {
+    let bridged: Vec<&str> = cfg
+        .routes
+        .iter()
+        .filter(|(_, route)| {
+            route.enabled_targets().any(|t| {
+                cfg.providers
+                    .get(&t.provider)
+                    .is_some_and(|p| !p.spec.is_anthropic())
+            })
+        })
+        .map(|(id, _)| id.as_str())
+        .collect();
+    match &cfg.safeguards.review_route {
+        Some(route) => {
+            // `resolve_route`, not `routes.contains_key`: the reviewer resolves
+            // the requested id the way every request does, so rule-2/rule-3
+            // spellings work — and a route with no enabled target (or a
+            // missing provider) fails here exactly as it would at review time.
+            if let Err(e) = cfg.resolve_route(route) {
+                return Check::warn(
+                    "safeguards-review",
+                    format!("[safeguards] review_route {route:?} does not resolve"),
+                    format!(
+                        "point `review_route` at a configured route with an enabled target — \
+                         until it resolves, every Auto mode review degrades to `unsupported` \
+                         ({e})"
+                    ),
+                )
+                .detail_if(
+                    (!bridged.is_empty())
+                        .then(|| format!("bridged routes: {}", bridged.join(", "))),
+                );
+            }
+            Check::ok(
+                "safeguards-review",
+                format!("Auto mode reviews are classified by route {route:?}"),
+            )
+            .detail_if((!bridged.is_empty()).then(|| {
+                format!(
+                    "bridged routes the review answers for: {}",
+                    bridged.join(", ")
+                )
+            }))
+        }
+        None if bridged.is_empty() => Check::ok(
+            "safeguards-review",
+            "no bridged route — providers answer Auto mode reviews natively",
+        ),
+        None => Check::warn(
+            "safeguards-review",
+            format!(
+                "{} bridged route(s) cannot carry the Auto mode review to their provider",
+                bridged.len()
+            ),
+            "set `[safeguards] review_route = \"<route-id>\"` in config.toml — without it, \
+             those sessions fall back to Claude Code's built-in safety check, which ends \
+             in 2027",
+        )
+        .with_detail(format!("bridged routes: {}", bridged.join(", "))),
     }
 }
 
@@ -1873,6 +1945,123 @@ model = "claude-sonnet-4-5"
             Status::Skip,
             "provider-reach must not run without --live"
         );
+    }
+
+    // -- the safeguards-review lint ------------------------------------------
+
+    #[tokio::test]
+    async fn a_bridged_route_without_a_review_route_is_warned() {
+        let raw = r#"
+[server]
+listen = "127.0.0.1:8710"
+
+[providers.zen-go]
+spec = "openai"
+base_url = "https://opencode.ai/zen/go"
+api_key = "k"
+
+[routes."claude-sonnet-5"]
+[[routes."claude-sonnet-5".target]]
+provider = "zen-go"
+model = "deepseek-v4-flash"
+"#;
+        let path = write_config_tagged("doctor-safeguards-warn", raw);
+        let checks = diagnose_with(path, raw, memory_store()).await;
+        let check = checks
+            .iter()
+            .find(|c| c.id == "safeguards-review")
+            .expect("safeguards-review runs");
+        assert_eq!(check.status, Status::Warn, "{}", check.summary);
+    }
+
+    #[tokio::test]
+    async fn a_configured_review_route_satisfies_the_safeguards_check() {
+        let raw = r#"
+[server]
+listen = "127.0.0.1:8710"
+
+[providers.zen-go]
+spec = "openai"
+base_url = "https://opencode.ai/zen/go"
+api_key = "k"
+
+[routes."claude-sonnet-5"]
+[[routes."claude-sonnet-5".target]]
+provider = "zen-go"
+model = "deepseek-v4-flash"
+
+[safeguards]
+review_route = "claude-sonnet-5"
+"#;
+        let path = write_config_tagged("doctor-safeguards-ok", raw);
+        let checks = diagnose_with(path, raw, memory_store()).await;
+        let check = checks
+            .iter()
+            .find(|c| c.id == "safeguards-review")
+            .expect("safeguards-review runs");
+        assert_eq!(check.status, Status::Ok, "{}", check.summary);
+    }
+
+    #[tokio::test]
+    async fn a_review_route_that_cannot_serve_is_warned() {
+        // A configured review route whose only target is disabled: validate
+        // passes (the config serves its own routes fine), and this lint is
+        // where the silently-dead review gets called out.
+        let raw = r#"
+[server]
+listen = "127.0.0.1:8710"
+
+[providers.zen-go]
+spec = "openai"
+base_url = "https://opencode.ai/zen/go"
+api_key = "k"
+
+[routes."claude-sonnet-5"]
+[[routes."claude-sonnet-5".target]]
+provider = "zen-go"
+model = "deepseek-v4-flash"
+
+[routes.classifier]
+[[routes.classifier.target]]
+provider = "zen-go"
+model = "deepseek-v4-flash"
+enabled = false
+
+[safeguards]
+review_route = "classifier"
+"#;
+        let path = write_config_tagged("doctor-safeguards-unservable", raw);
+        let checks = diagnose_with(path, raw, memory_store()).await;
+        let check = checks
+            .iter()
+            .find(|c| c.id == "safeguards-review")
+            .expect("safeguards-review runs");
+        assert_eq!(check.status, Status::Warn, "{}", check.summary);
+    }
+
+    #[tokio::test]
+    async fn anthropic_only_routes_need_no_safeguards_review_route() {
+        let raw = r#"
+[server]
+listen = "127.0.0.1:8710"
+
+[providers.zen]
+spec = "anthropic"
+base_url = "https://opencode.ai/zen"
+api_key = "k"
+
+[routes."claude-sonnet-5"]
+[[routes."claude-sonnet-5".target]]
+provider = "zen"
+model = "claude-sonnet-4-5"
+"#;
+        let path = write_config_tagged("doctor-safeguards-native", raw);
+        let checks = diagnose_with(path, raw, memory_store()).await;
+        let check = checks
+            .iter()
+            .find(|c| c.id == "safeguards-review")
+            .expect("safeguards-review runs");
+        assert_eq!(check.status, Status::Ok, "{}", check.summary);
     }
 
     // -- the two shape lints added with peak-hours / array-only targets ------

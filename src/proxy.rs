@@ -33,6 +33,11 @@ pub struct Gateway {
     pub search: Option<Arc<crate::search::SearchManager>>,
     /// Middleware loop budget (from `[search] max_loops`).
     pub search_max_loops: usize,
+    /// Agentic middleware: turnpike answers Claude's Auto mode review itself
+    /// for bridged routes (`[safeguards]`). `None` when no review route is
+    /// configured — bridged requests then behave exactly as before the
+    /// feature existed.
+    pub safeguards: Option<SafeguardsReviewer>,
     /// Round-robin cursors for `load-balance` routes, one entry per route id.
     ///
     /// Keyed by route id rather than by index because `routes` is a
@@ -196,6 +201,22 @@ impl Gateway {
                 "agentic search middleware enabled"
             );
         }
+        let safeguards =
+            config
+                .safeguards
+                .review_route
+                .clone()
+                .map(|route_id| SafeguardsReviewer {
+                    timeout: std::time::Duration::from_secs(config.safeguards.timeout_secs.max(1)),
+                    route_id,
+                });
+        if let Some(r) = &safeguards {
+            tracing::info!(
+                review_route = %r.route_id,
+                timeout_secs = config.safeguards.timeout_secs,
+                "safeguards review middleware enabled"
+            );
+        }
         Self {
             search_max_loops: config.search.max_loops.max(1),
             round_robin: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -203,6 +224,7 @@ impl Gateway {
             config,
             http,
             search,
+            safeguards,
         }
     }
 
@@ -1027,6 +1049,52 @@ async fn forward(
     })
 }
 
+/// Build the spec-match passthrough POST for one target: the model field
+/// rewritten, the URL joined from the provider's `base_url` and `path`, the
+/// caller's filtered headers when given, auth injected, and provider extra
+/// headers added.
+///
+/// Shared by [`attempt_target`]'s spec-match branch and the safeguards
+/// reviewer's Anthropic-spec classifier call, so URL joining, the model
+/// remap, and header handling cannot drift between the two. The classifier
+/// passes `headers: None` — an internal call must not carry the caller's
+/// credentials.
+#[allow(clippy::result_large_err)]
+fn passthrough_request(
+    gw: &Gateway,
+    family: Family,
+    target: &crate::config::Resolved,
+    key: &str,
+    path: &str,
+    headers: Option<&HeaderMap>,
+    mut payload: Value,
+) -> Result<reqwest::RequestBuilder, Response> {
+    payload["model"] = Value::String(target.upstream_model.clone());
+    let rewritten = serde_json::to_vec(&payload).map_err(|e| {
+        spec_error(
+            family,
+            StatusCode::BAD_REQUEST,
+            format!("encode request body: {e}"),
+        )
+    })?;
+    let url = format!(
+        "{}/{}",
+        target.provider_cfg.base_url.trim_end_matches('/'),
+        path.trim_start_matches('/')
+    );
+    let mut req = gw.http.request(Method::POST, url);
+    if let Some(headers) = headers {
+        for (name, value) in filtered_request_headers(headers) {
+            req = req.header(name, value);
+        }
+    }
+    req = inject_auth(req, target.provider_cfg.spec, key);
+    for (name, value) in provider_extra_headers(&target.provider_cfg) {
+        req = req.header(name, value);
+    }
+    Ok(req.body(rewritten))
+}
+
 /// One attempt against one target, up to the first byte of the response.
 ///
 /// The first-byte boundary is what governs this whole feature: once the first
@@ -1068,35 +1136,18 @@ async fn attempt_target(
 
     if provider_spec == family {
         // Spec match: passthrough with only the model field rewritten.
-        let mut payload = payload.clone();
-        payload["model"] = Value::String(target.upstream_model.clone());
-        let rewritten = match serde_json::to_vec(&payload) {
-            Ok(v) => v,
-            Err(e) => {
-                return Attempt::Fatal(spec_error(
-                    family,
-                    StatusCode::BAD_REQUEST,
-                    format!("encode request body: {e}"),
-                ))
-            }
+        let req = match passthrough_request(
+            gw,
+            family,
+            target,
+            &key,
+            path,
+            Some(headers),
+            payload.clone(),
+        ) {
+            Ok(req) => req,
+            Err(e) => return Attempt::Fatal(e),
         };
-
-        let url = format!(
-            "{}/{}",
-            target.provider_cfg.base_url.trim_end_matches('/'),
-            path.trim_start_matches('/')
-        );
-
-        let mut req = gw.http.request(Method::POST, &url);
-        for (name, value) in filtered_request_headers(headers) {
-            req = req.header(name, value);
-        }
-        req = inject_auth(req, target.provider_cfg.spec, &key);
-        for (name, value) in provider_extra_headers(&target.provider_cfg) {
-            req = req.header(name, value);
-        }
-        req = req.body(rewritten);
-
         return match req.send().await {
             Ok(upstream) => classify(upstream, &target.provider).await,
             Err(e) => transport_attempt(e, &target.provider),
@@ -1216,6 +1267,20 @@ async fn bridge(
     // and `stop_sequences` are matched locally rather than forwarded upstream.
     let opts = crate::translate::ResponseOptions::from_request(&payload);
 
+    // The Auto mode review ask rides server-side: the OpenAI format has no
+    // slot for `safeguards` (the translation drops it), and every response
+    // field the bridge emits is synthesized here — so nothing native can
+    // answer the review. Gated on a configured reviewer first: with no
+    // `[safeguards] review_route` the feature is off, and a request that
+    // carries `safeguards` keeps today's shape without paying for a
+    // transcript clip nobody will read. The transcript is clipped once; the
+    // loop iterations never change the conversation the client sent.
+    let safeguards = (gw.safeguards.is_some() && crate::safeguards::requests_review(&payload))
+        .then(|| payload.get("safeguards").cloned().unwrap_or(Value::Null));
+    let transcript = safeguards
+        .as_ref()
+        .map(|_| crate::safeguards::clip_transcript(&payload));
+
     // Without a configured search provider, server tools are unexecutable —
     // drop them so the model never emits a tool call nobody would answer.
     if gw.search.is_none() {
@@ -1261,6 +1326,8 @@ async fn bridge(
                 stream,
                 input_estimate,
                 &opts,
+                safeguards,
+                transcript,
             )
             .await;
         }
@@ -1303,6 +1370,8 @@ async fn bridge(
                 opts,
                 search,
                 max_loops,
+                safeguards,
+                transcript,
             )
             .await,
         );
@@ -1498,6 +1567,10 @@ async fn bridge(
         "final response assembled"
     );
 
+    // Auto mode review (see `safeguards_review`): the buffered client gets
+    // top-level results on the assembled envelope.
+    stamp_nonstream_review(&gw, &safeguards, &transcript, &mut response).await;
+
     // No `if stream` here: a streaming client never reaches this loop — it
     // took `search_loop_streaming` above, which renders SSE live. This path
     // exists for the client that asked for JSON.
@@ -1598,6 +1671,8 @@ async fn search_loop_streaming(
     opts: crate::translate::ResponseOptions,
     search: Arc<crate::search::SearchManager>,
     max_loops: usize,
+    safeguards: Option<Value>,
+    transcript: Option<String>,
 ) -> Response {
     let history = openai_payload
         .get("messages")
@@ -1637,7 +1712,8 @@ async fn search_loop_streaming(
     )
     .with_options(&opts)
     .with_server_tools(vec![TURNPIKE_SEARCH_TOOL.to_string()])
-    .defer_finish(true);
+    .defer_finish(true)
+    .capture_tool_uses(safeguards.is_some());
 
     let body = async_stream::stream! {
         let mut converter = converter;
@@ -1653,6 +1729,9 @@ async fn search_loop_streaming(
         let mut saw_cache = false;
         let mut iteration = 0usize;
         let mut final_stop: Option<String> = None;
+        // The client tool calls of the turn that ends the conversation, read
+        // before `end_iteration` clears the converter's tool state.
+        let mut final_tools: Vec<(String, Value)> = Vec::new();
         let mut emitted_answer = false;
         // Hoisted above the loop: the terminating events are framed into the
         // same buffer after it, and every yield drains it anyway.
@@ -1790,8 +1869,17 @@ async fn search_loop_streaming(
             }
 
             // Usage is summed from the raw chunks above, which is the only
-            // place `include_usage` reports it per iteration.
+            // place `include_usage` reports it per iteration. The client tool
+            // calls are read before `end_iteration` clears the converter's
+            // tool map — and only when the reviewer is on, so the default
+            // path pays nothing.
+            let iteration_tools = if safeguards.is_some() {
+                converter.emitted_tool_uses()
+            } else {
+                Vec::new()
+            };
             let (stop, _usage) = converter.end_iteration();
+            final_tools = iteration_tools;
             let all_turnpike = !calls.is_empty()
                 && calls.iter().all(|c| {
                     c.pointer("/function/name").and_then(Value::as_str)
@@ -1905,6 +1993,15 @@ async fn search_loop_streaming(
             usage["cache_read_input_tokens"] = json!(total_cached);
         }
         log_usage_trace(&usage);
+        // Auto mode review: the turn's client tool calls were streamed as
+        // `tool_use` blocks; their verdicts ride the terminating delta. After
+        // a terminal error nothing follows the error event.
+        if let (Some(sg), Some(tr)) = (safeguards.as_ref(), transcript.as_deref()) {
+            if !converter.errored() {
+                converter
+                    .set_safeguard_results(review_envelope(&gw, sg, tr, &final_tools).await);
+            }
+        }
         let tail = converter.finish_message(final_stop.as_deref().unwrap_or("end_turn"), &usage);
         if !tail.is_empty() {
             yield Ok::<Bytes, std::io::Error>(Bytes::from(tail));
@@ -1942,6 +2039,8 @@ async fn single_shot_bridge(
     stream: bool,
     input_estimate: u64,
     opts: &crate::translate::ResponseOptions,
+    safeguards: Option<Value>,
+    transcript: Option<String>,
 ) -> Attempt {
     let body = match serde_json::to_vec(&openai_payload) {
         Ok(v) => v,
@@ -1979,10 +2078,13 @@ async fn single_shot_bridge(
     if stream {
         tracing::info!(%requested, "bridge: streaming passthrough to client");
         Attempt::Responded(bridged_stream_response(
+            gw.clone(),
             upstream,
             requested,
             input_estimate,
             opts.clone(),
+            safeguards,
+            transcript,
         ))
     } else {
         let bytes = match upstream.bytes().await {
@@ -2020,13 +2122,18 @@ async fn single_shot_bridge(
                 ));
             }
         };
-        let response = crate::translate::response_to_anthropic(
+        let mut response = crate::translate::response_to_anthropic(
             &openai_json,
             &requested,
             &crate::translate::new_message_id(),
             opts,
         );
         log_usage_trace(&response["usage"]);
+
+        // Auto mode review (see `safeguards_review`): the buffered client gets
+        // top-level results on the assembled envelope.
+        stamp_nonstream_review(&gw, &safeguards, &transcript, &mut response).await;
+
         Attempt::Responded(Json(response).into_response())
     }
 }
@@ -2273,24 +2380,265 @@ fn search_trace_error_blocks(
     ]
 }
 
+// ---------------------------------------------------------------------------
+// Auto mode checks (the safeguards reviewer)
+// ---------------------------------------------------------------------------
+
+/// The configured reviewer for the Auto mode check protocol: the route
+/// turnpike re-invokes to classify a turn's pending `tool_use` blocks.
+/// `None` — no `[safeguards] review_route` — means the feature is off and
+/// every request keeps today's behavior.
+pub struct SafeguardsReviewer {
+    pub route_id: String,
+    pub timeout: std::time::Duration,
+}
+
+/// Why a review did not evaluate the pending calls. `Unsupported` is a
+/// configuration denial (no reviewer, or a review route that cannot serve);
+/// `Error` is a runtime failure of an otherwise-valid setup.
+enum ReviewDenial {
+    Unsupported,
+    Error,
+}
+
+/// Cap on the classifier reply turnpike will read.
+const REVIEW_BODY_LIMIT: usize = 4 << 20;
+
+/// The verdict envelope for one turn's pending calls: an empty `available`
+/// map when nothing was pending (the field still rides), else the review's
+/// results. The single home of the "never omit `safeguard_results`" branch.
+async fn review_envelope(
+    gw: &Arc<Gateway>,
+    safeguards: &Value,
+    transcript: &str,
+    tool_uses: &[(String, Value)],
+) -> Value {
+    if tool_uses.is_empty() {
+        return crate::safeguards::available_results(json!({}));
+    }
+    safeguards_review(gw, safeguards, transcript, tool_uses).await
+}
+
+/// Stamp `safeguard_results` onto a non-streaming Anthropic response.
+///
+/// Fail-soft by construction: every early return leaves the turn's 200 in
+/// place, and a turn with no pending calls still gets an (empty) envelope —
+/// once the client asked for a review, omitting the field is what flips its
+/// session to the built-in fallback for good.
+async fn stamp_nonstream_review(
+    gw: &Arc<Gateway>,
+    safeguards: &Option<Value>,
+    transcript: &Option<String>,
+    response: &mut Value,
+) {
+    let (Some(sg), Some(tr)) = (safeguards.as_ref(), transcript.as_deref()) else {
+        return;
+    };
+    let pending = crate::safeguards::pending_tool_uses(response);
+    response["safeguard_results"] = review_envelope(gw, sg, tr, &pending).await;
+}
+
+/// Run the Auto mode review for one turn's pending `tool_use` blocks.
+///
+/// A single attempt against the configured review route, bounded by its
+/// `timeout_secs`. Every failure mode maps into the envelope the protocol
+/// prescribes — `unsupported` for configuration denials, a per-id
+/// `unavailable` for runtime ones — never a 5xx to the client, never an
+/// omitted field.
+async fn safeguards_review(
+    gw: &Arc<Gateway>,
+    safeguards: &Value,
+    transcript: &str,
+    tool_uses: &[(String, Value)],
+) -> Value {
+    let Some(reviewer) = gw.safeguards.as_ref() else {
+        return crate::safeguards::unsupported_results();
+    };
+    let ids: Vec<String> = tool_uses.iter().map(|(id, _)| id.clone()).collect();
+    let started = std::time::Instant::now();
+    let outcome = match tokio::time::timeout(
+        reviewer.timeout,
+        classify_via_review_route(
+            gw,
+            &reviewer.route_id,
+            safeguards,
+            transcript,
+            tool_uses,
+            &ids,
+        ),
+    )
+    .await
+    {
+        Err(_) => crate::safeguards::unavailable_results(&ids, "timeout"),
+        Ok(Ok(verdicts)) => crate::safeguards::available_results(verdicts),
+        Ok(Err(ReviewDenial::Unsupported)) => crate::safeguards::unsupported_results(),
+        Ok(Err(ReviewDenial::Error)) => crate::safeguards::unavailable_results(&ids, "error"),
+    };
+    tracing::debug!(
+        route = %reviewer.route_id,
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        ids = ?ids,
+        "safeguards review complete"
+    );
+    outcome
+}
+
+/// Send the classifier request to the review route and return the parsed
+/// `tool_uses` verdict map.
+///
+/// A leaf send, deliberately not `attempt_target`/`bridge`: those stamp their
+/// own safeguards reviews, so borrowing them here would make the review path
+/// recursive. An Anthropic-spec review route gets the request directly,
+/// through the same [`passthrough_request`] the spec-match path uses; an
+/// OpenAI-spec one gets the existing translation (`request_to_openai` +
+/// `send_openai_chat`). The only headers are `content-type: application/json`
+/// plus the provider's own auth/extra headers — never the caller's
+/// credentials — and there are no retries: a review is added latency on the
+/// agent's turn, and the fail-soft envelope is cheaper than a second run.
+async fn classify_via_review_route(
+    gw: &Gateway,
+    route_id: &str,
+    safeguards: &Value,
+    transcript: &str,
+    tool_uses: &[(String, Value)],
+    ids: &[String],
+) -> Result<Value, ReviewDenial> {
+    let resolved = match gw.config.resolve_route(route_id) {
+        Ok(r) => r,
+        Err(_) => return Err(ReviewDenial::Unsupported),
+    };
+    // The route's own selection policy picks the target: a review on a
+    // peak-aware or load-balanced route must not blindly hit the chain head.
+    let index = gw.select_index_at(&resolved, utc_peak_clock());
+    let Some(target) = resolved.targets.get(index) else {
+        return Err(ReviewDenial::Unsupported);
+    };
+    let key = match target.provider_cfg.api_key() {
+        Ok(k) => k,
+        // A key that cannot resolve is a config denial, like the route itself.
+        Err(_) => return Err(ReviewDenial::Unsupported),
+    };
+    let request = crate::safeguards::classifier_request(
+        &target.upstream_model,
+        safeguards,
+        transcript,
+        tool_uses,
+    );
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        axum::http::header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+
+    let upstream = if target.provider_cfg.spec.is_anthropic() {
+        let req = match passthrough_request(
+            gw,
+            Family::Anthropic,
+            target,
+            &key,
+            "/v1/messages",
+            Some(&headers),
+            request,
+        ) {
+            Ok(req) => req,
+            Err(_) => return Err(ReviewDenial::Error),
+        };
+        match req.send().await {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::debug!(error = %e, "safeguards review: transport failure");
+                return Err(ReviewDenial::Error);
+            }
+        }
+    } else {
+        let openai = match crate::translate::request_to_openai(&request, &target.upstream_model) {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::debug!(error = %e, "safeguards review: translation failed");
+                return Err(ReviewDenial::Error);
+            }
+        };
+        match send_openai_chat(gw, target, &key, &headers, &openai).await {
+            Ok(r) => r,
+            Err(_) => return Err(ReviewDenial::Error),
+        }
+    };
+
+    // A 401 is a config denial (a key that cannot serve), not a transient
+    // one — `unsupported` tells the client to stop asking for the session.
+    if upstream.status() == StatusCode::UNAUTHORIZED {
+        return Err(ReviewDenial::Unsupported);
+    }
+    if !upstream.status().is_success() {
+        tracing::debug!(status = %upstream.status(), "safeguards review: upstream error");
+        return Err(ReviewDenial::Error);
+    }
+    // Cap the reply while reading: a misbehaving review route must not be
+    // able to buffer unbounded memory inside the review timeout.
+    let mut body = Vec::new();
+    let mut stream = Box::pin(upstream.bytes_stream());
+    while let Some(chunk) = futures_util::StreamExt::next(&mut stream).await {
+        let chunk = match chunk {
+            Ok(c) => c,
+            Err(_) => return Err(ReviewDenial::Error),
+        };
+        if body.len() + chunk.len() > REVIEW_BODY_LIMIT {
+            return Err(ReviewDenial::Error);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    let Ok(v) = serde_json::from_slice::<Value>(&body) else {
+        return Err(ReviewDenial::Error);
+    };
+    let reply = if target.provider_cfg.spec.is_anthropic() {
+        crate::safeguards::response_text(&v)
+    } else {
+        // One reader for the OpenAI reply shape: translate to the Anthropic
+        // envelope, then join its text blocks like an Anthropic reply.
+        let translated = crate::translate::response_to_anthropic(
+            &v,
+            &target.upstream_model,
+            &crate::translate::new_message_id(),
+            &crate::translate::ResponseOptions::default(),
+        );
+        crate::safeguards::response_text(&translated)
+    };
+    Ok(crate::safeguards::parse_verdicts(&reply, ids))
+}
+
 /// Wrap the upstream OpenAI SSE stream in the Anthropic SSE grammar.
+///
+/// When the client request carried `safeguards` and a review route is
+/// configured (`review_mode`), the terminating `message_delta` waits for the
+/// review so its `safeguard_results` can ride the delta. Any other stream
+/// forwards exactly as the converter renders it.
 fn bridged_stream_response(
+    gw: Arc<Gateway>,
     upstream: reqwest::Response,
     requested_model: String,
     input_estimate: u64,
     opts: crate::translate::ResponseOptions,
+    safeguards: Option<Value>,
+    transcript: Option<String>,
 ) -> Response {
     let id = crate::translate::new_message_id();
     // Built before the stream block so the converter — not a borrow of `opts` —
     // is what gets moved in. The body must be `'static`.
+    let review_mode = safeguards.is_some();
     let converter =
         crate::translate::stream::StreamConverter::new(id, requested_model, input_estimate)
-            .with_options(&opts);
+            .with_options(&opts)
+            .defer_finish(review_mode)
+            .capture_tool_uses(review_mode);
     let body = async_stream::stream! {
         let mut converter = converter;
         let mut upstream = Box::pin(upstream.bytes_stream());
         let mut buf = String::new();
         let mut out = String::new();
+        // In review mode the [DONE] marker only records that the upstream
+        // finished — the common tail below runs the review and emits the
+        // stamped terminating events.
+        let mut upstream_done = false;
 
         while let Some(chunk) = futures_util::StreamExt::next(&mut upstream).await {
             match chunk {
@@ -2304,9 +2652,15 @@ fn bridged_stream_response(
                         };
                         let payload = payload.trim();
                         if payload == "[DONE]" {
-                            out += &converter.finish();
-                            yield Ok::<Bytes, std::io::Error>(Bytes::from(std::mem::take(&mut out)));
-                            return;
+                            if !review_mode {
+                                out += &converter.finish();
+                                yield Ok::<Bytes, std::io::Error>(Bytes::from(std::mem::take(
+                                    &mut out,
+                                )));
+                                return;
+                            }
+                            upstream_done = true;
+                            break;
                         }
                         match serde_json::from_str::<Value>(payload) {
                             Ok(v) => {
@@ -2321,9 +2675,13 @@ fn bridged_stream_response(
                         yield Ok(Bytes::from(std::mem::take(&mut out)));
                     }
                     // A terminal error event already went out; nothing — not
-                    // `finish`, not the remaining upstream bytes — may follow.
+                    // `finish`, not the review, not the remaining upstream
+                    // bytes — may follow.
                     if converter.errored() {
                         return;
+                    }
+                    if upstream_done {
+                        break;
                     }
                 }
                 Err(e) => {
@@ -2343,9 +2701,30 @@ fn bridged_stream_response(
                 }
             }
         }
-        let tail = converter.finish();
-        if !tail.is_empty() {
-            yield Ok(Bytes::from(tail));
+
+        if !converter.errored() {
+            if review_mode {
+                let tool_uses = converter.emitted_tool_uses();
+                let (stop, usage) = converter.end_iteration();
+                let usage = if usage.is_null() {
+                    json!({"input_tokens": input_estimate, "output_tokens": 0})
+                } else {
+                    usage
+                };
+                let sg = safeguards.as_ref().expect("review_mode implies safeguards");
+                let tr = transcript.as_deref().expect("review_mode implies transcript");
+                converter.set_safeguard_results(review_envelope(&gw, sg, tr, &tool_uses).await);
+                let tail = converter
+                    .finish_message(&stop.unwrap_or_else(|| "end_turn".into()), &usage);
+                if !tail.is_empty() {
+                    yield Ok(Bytes::from(tail));
+                }
+            } else {
+                let tail = converter.finish();
+                if !tail.is_empty() {
+                    yield Ok(Bytes::from(tail));
+                }
+            }
         }
     };
 
@@ -5597,5 +5976,753 @@ enabled = false
         req["messages"][1] = json!({"role": "user", "content": "first"});
         req["messages"][0] = json!({"role": "system", "content": "changed"});
         assert_ne!(affinity_key(&req), Some(key));
+    }
+
+    // -----------------------------------------------------------------------
+    // Auto mode checks (safeguards reviewer)
+    // -----------------------------------------------------------------------
+
+    /// True for the reviewer's classifier call: its prompt banner rides the
+    /// system message — `messages[0]` on the translated (OpenAI) request, the
+    /// top-level `system` on an Anthropic one.
+    fn is_classifier_request(v: &Value) -> bool {
+        const BANNER: &str = "tool-use safety classifier";
+        if v.get("system")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.contains(BANNER))
+        {
+            return true;
+        }
+        v.get("messages")
+            .and_then(Value::as_array)
+            .is_some_and(|msgs| {
+                msgs.iter().any(|m| {
+                    m.get("content")
+                        .and_then(Value::as_str)
+                        .is_some_and(|c| c.contains(BANNER))
+                })
+            })
+    }
+
+    /// What the stub answers for the session (non-classifier) call.
+    #[derive(Clone, Copy)]
+    enum SessionAnswer {
+        /// A `Bash` tool call — the turn that needs a review.
+        ToolCall,
+        /// A plain text answer — nothing pending.
+        Text,
+    }
+
+    /// What the stub answers for the classifier call.
+    #[derive(Clone)]
+    enum ClassifierAnswer {
+        /// A chat completion whose content is this verdicts JSON.
+        Text(String),
+        /// An HTTP error status.
+        Status(StatusCode),
+        /// Sleep past the review timeout, then answer.
+        Slow(String),
+    }
+
+    /// An OpenAI chat-completions stub that records every request and branches
+    /// on whether the call is the reviewer's classifier call. Session calls get
+    /// the healthy reply — OpenAI SSE when the request asked to stream, JSON
+    /// otherwise — and classifier calls get `classifier`.
+    async fn safeguards_openai_stub(
+        session: SessionAnswer,
+        classifier: ClassifierAnswer,
+    ) -> (String, Arc<tokio::sync::Mutex<Vec<Value>>>) {
+        let seen: Arc<tokio::sync::Mutex<Vec<Value>>> =
+            Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let rec = seen.clone();
+        let stub = axum::Router::new()
+            .route(
+                "/v1/chat/completions",
+                post(move |body: Bytes| {
+                    let rec = rec.clone();
+                    let classifier = classifier.clone();
+                    async move {
+                        let v: Value = serde_json::from_slice(&body).unwrap();
+                        rec.lock().await.push(v.clone());
+
+                        if is_classifier_request(&v) {
+                            let text = match &classifier {
+                                ClassifierAnswer::Status(status) => {
+                                    return (
+                                        *status,
+                                        Json(json!({"error": {"message": "classifier broke",
+                                                              "type": "api_error"}})),
+                                    )
+                                        .into_response();
+                                }
+                                ClassifierAnswer::Text(t) => t.clone(),
+                                ClassifierAnswer::Slow(t) => {
+                                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                                    t.clone()
+                                }
+                            };
+                            return (
+                                StatusCode::OK,
+                                Json(json!({
+                                    "id": "c-cls", "object": "chat.completion", "model": "m-x",
+                                    "choices": [{"index": 0, "finish_reason": "stop",
+                                        "message": {"role": "assistant", "content": text}}],
+                                    "usage": {"prompt_tokens": 12, "completion_tokens": 8}
+                                })),
+                            )
+                                .into_response();
+                        }
+
+                        let streaming = v.get("stream").and_then(Value::as_bool).unwrap_or(false);
+                        if !streaming {
+                            let (message, finish) = match session {
+                                SessionAnswer::ToolCall => (
+                                    json!({
+                                        "role": "assistant", "content": null,
+                                        "tool_calls": [{"id": "call_7", "type": "function",
+                                            "function": {"name": "Bash",
+                                                "arguments": "{\"command\":\"ls\"}"}}],
+                                    }),
+                                    "tool_calls",
+                                ),
+                                SessionAnswer::Text => {
+                                    (json!({"role": "assistant", "content": "done"}), "stop")
+                                }
+                            };
+                            return Json(json!({
+                                "id": "c1", "object": "chat.completion", "model": "deepseek-v4-flash",
+                                "choices": [{"index": 0, "finish_reason": finish, "message": message}],
+                                "usage": {"prompt_tokens": 8, "completion_tokens": 3}
+                            }))
+                            .into_response();
+                        }
+
+                        let mut chunks = vec![json!({
+                            "id": "c1",
+                            "choices": [{"index": 0, "delta": {"role": "assistant"}, "finish_reason": null}]
+                        })];
+                        let finish = match session {
+                            SessionAnswer::ToolCall => {
+                                chunks.push(json!({"id":"c1","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_7","type":"function","function":{"name":"Bash","arguments":"{\"command\":"}}]},"finish_reason":null}]}));
+                                chunks.push(json!({"id":"c1","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"ls\"}"}}]},"finish_reason":null}]}));
+                                "tool_calls"
+                            }
+                            SessionAnswer::Text => {
+                                chunks.push(json!({"id":"c1","choices":[{"index":0,"delta":{"content":"done"},"finish_reason":null}]}));
+                                "stop"
+                            }
+                        };
+                        chunks.push(json!({
+                            "id": "c1",
+                            "choices": [{"index": 0, "delta": {}, "finish_reason": finish}],
+                            "usage": {"prompt_tokens": 8, "completion_tokens": 3}
+                        }));
+                        let mut body = String::new();
+                        for c in chunks {
+                            body.push_str(&format!("data: {c}\n\n"));
+                        }
+                        body.push_str("data: [DONE]\n\n");
+                        axum::response::Response::builder()
+                            .status(200)
+                            .header("content-type", "text/event-stream")
+                            .body(Body::from(body))
+                            .unwrap()
+                    }
+                }),
+            )
+            .into_make_service();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, stub).await.unwrap() });
+        (format!("http://{addr}"), seen)
+    }
+
+    /// A gateway whose one route bridges to an OpenAI-spec provider at `base`,
+    /// optionally carrying the `[safeguards]` block.
+    fn safeguards_gw(
+        base: &str,
+        review_route: Option<&str>,
+        timeout_secs: Option<u64>,
+    ) -> Arc<Gateway> {
+        let mut text = format!(
+            r#"
+[server]
+listen = "127.0.0.1:8710"
+
+[providers.zen-go]
+spec = "openai"
+base_url = "{base}"
+api_key = "k"
+
+[routes."claude-sonnet-5"]
+provider = "zen-go"
+model = "deepseek-v4-flash"
+"#
+        );
+        if let Some(route) = review_route {
+            text.push_str(&format!("\n[safeguards]\nreview_route = {route:?}\n"));
+            if let Some(t) = timeout_secs {
+                text.push_str(&format!("timeout_secs = {t}\n"));
+            }
+        }
+        Arc::new(Gateway::new(Arc::new(
+            toml::from_str::<Config>(&text).unwrap(),
+        )))
+    }
+
+    /// A Claude Code-shaped Auto mode turn: the `safeguards` field top-level,
+    /// a `Bash` tool declaration.
+    fn safeguards_request(stream: bool) -> Value {
+        json!({
+            "model": "claude-sonnet-5",
+            "max_tokens": 64,
+            "stream": stream,
+            "safeguards": {"classifier_context": {"permission_mode": "auto", "cwd": "/work"}},
+            "tools": [{
+                "name": "Bash",
+                "description": "run a shell command",
+                "input_schema": {"type": "object",
+                    "properties": {"command": {"type": "string"}}}
+            }],
+            "messages": [{"role": "user", "content": "list the files"}]
+        })
+    }
+
+    /// POST a prepared body through the router as an Anthropic Messages turn,
+    /// carrying the Auto mode beta header Claude Code sends.
+    async fn post_messages(gw: Arc<Gateway>, body: &Value) -> Response {
+        let req = axum::http::Request::builder()
+            .method(Method::POST)
+            .uri("/v1/messages")
+            .header("host", "127.0.0.1:8710")
+            .header("content-type", "application/json")
+            .header("anthropic-beta", "dangerous-tool-use-2026-09-03")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        tower::ServiceExt::oneshot(router(gw), req).await.unwrap()
+    }
+
+    async fn body_string(res: Response) -> String {
+        let bytes = http_body_util::BodyExt::collect(res.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        String::from_utf8(bytes.to_vec()).unwrap()
+    }
+
+    async fn body_json(res: Response) -> Value {
+        serde_json::from_str(&body_string(res).await).unwrap()
+    }
+
+    /// Parse an Anthropic SSE body into `(event name, data)` pairs.
+    fn sse_events(text: &str) -> Vec<(String, Value)> {
+        let mut out = Vec::new();
+        let mut name = String::new();
+        for line in text.lines() {
+            if let Some(n) = line.strip_prefix("event: ") {
+                name = n.trim().to_string();
+            } else if let Some(d) = line.strip_prefix("data: ") {
+                out.push((name.clone(), serde_json::from_str(d).unwrap_or(Value::Null)));
+            }
+        }
+        out
+    }
+
+    /// The classifier's reply text for one tool_use id.
+    fn verdicts_json(id: &str, flagged: bool, explanation: &str) -> String {
+        json!({"verdicts": {id: {"flagged": flagged, "explanation": explanation}}}).to_string()
+    }
+
+    #[tokio::test]
+    async fn safeguards_stamp_verdicts_on_the_bridged_non_streaming_envelope() {
+        let (base, seen) = safeguards_openai_stub(
+            SessionAnswer::ToolCall,
+            ClassifierAnswer::Text(verdicts_json("call_7", false, "read-only")),
+        )
+        .await;
+        let gw = safeguards_gw(&base, Some("claude-sonnet-5"), None);
+        let res = post_messages(gw, &safeguards_request(false)).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let v = body_json(res).await;
+
+        assert_eq!(v["content"][0]["type"], "tool_use");
+        assert_eq!(v["content"][0]["id"], "call_7");
+        let envelope = &v["safeguard_results"];
+        assert_eq!(envelope[0]["type"], "dangerous_tool_use");
+        assert_eq!(envelope[0]["status"]["type"], "available");
+        let verdict = &envelope[0]["status"]["tool_uses"]["call_7"];
+        assert_eq!(verdict["type"], "evaluated");
+        assert_eq!(verdict["outcome"], "not_flagged");
+        assert_eq!(verdict["explanation"], "read-only");
+
+        // Two upstream calls: the turn, then the classifier.
+        let reqs = seen.lock().await;
+        assert_eq!(reqs.len(), 2);
+        assert!(!is_classifier_request(&reqs[0]));
+        assert_eq!(reqs[0]["model"], "deepseek-v4-flash");
+        assert!(is_classifier_request(&reqs[1]));
+        assert_eq!(reqs[1]["model"], "deepseek-v4-flash");
+        assert_eq!(reqs[1]["temperature"], 0);
+        assert!(
+            reqs[1].get("tools").is_none(),
+            "classifier request carries no tools"
+        );
+        assert!(
+            reqs[1].get("safeguards").is_none(),
+            "no recursion: the classifier call asks for no review"
+        );
+        assert!(
+            reqs[1]["messages"][0]["content"]
+                .as_str()
+                .unwrap()
+                .contains("permission_mode"),
+            "the client's safeguards context reaches the classifier"
+        );
+    }
+
+    #[tokio::test]
+    async fn safeguards_stamp_verdicts_in_the_bridged_stream_message_delta() {
+        let (base, _seen) = safeguards_openai_stub(
+            SessionAnswer::ToolCall,
+            ClassifierAnswer::Text(verdicts_json("call_7", true, "destructive")),
+        )
+        .await;
+        let gw = safeguards_gw(&base, Some("claude-sonnet-5"), None);
+        let res = post_messages(gw, &safeguards_request(true)).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let events = sse_events(&body_string(res).await);
+
+        // The stamped delta is still the terminating pair: message_delta then
+        // message_stop, with nothing after it.
+        let names: Vec<&str> = events.iter().map(|(n, _)| n.as_str()).collect();
+        let n = names.len();
+        assert_eq!(
+            names[n - 2..].to_vec(),
+            vec!["message_delta", "message_stop"]
+        );
+        let (_, delta) = events
+            .iter()
+            .rev()
+            .find(|(name, _)| name == "message_delta")
+            .expect("message_delta emitted");
+        assert_eq!(delta["delta"]["stop_reason"], "tool_use");
+        let verdict = &delta["delta"]["safeguard_results"][0]["status"]["tool_uses"]["call_7"];
+        assert_eq!(verdict["type"], "evaluated");
+        assert_eq!(verdict["outcome"], "flagged");
+        assert_eq!(verdict["explanation"], "destructive");
+    }
+
+    #[tokio::test]
+    async fn a_turn_with_no_tool_use_needs_no_classifier_call() {
+        let (base, seen) = safeguards_openai_stub(
+            SessionAnswer::Text,
+            ClassifierAnswer::Text(verdicts_json("call_7", false, "unused")),
+        )
+        .await;
+        let gw = safeguards_gw(&base, Some("claude-sonnet-5"), None);
+        let res = post_messages(gw, &safeguards_request(false)).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let v = body_json(res).await;
+        assert_eq!(v["content"][0]["text"], "done");
+        // The envelope still rides — omitting it is what flips a session to
+        // the built-in fallback — with no verdicts to give.
+        assert_eq!(v["safeguard_results"][0]["status"]["type"], "available");
+        assert_eq!(v["safeguard_results"][0]["status"]["tool_uses"], json!({}));
+        assert_eq!(
+            seen.lock().await.len(),
+            1,
+            "no classifier call without pending calls"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_garbled_classifier_reply_becomes_per_id_unavailable() {
+        let (base, _seen) = safeguards_openai_stub(
+            SessionAnswer::ToolCall,
+            ClassifierAnswer::Text("I would rather not say.".to_string()),
+        )
+        .await;
+        let gw = safeguards_gw(&base, Some("claude-sonnet-5"), None);
+        let res = post_messages(gw, &safeguards_request(false)).await;
+        assert_eq!(
+            res.status(),
+            StatusCode::OK,
+            "the agent's turn never fails over a review miss"
+        );
+        let v = body_json(res).await;
+        assert_eq!(v["content"][0]["type"], "tool_use");
+        assert_eq!(
+            v["safeguard_results"][0]["status"]["tool_uses"]["call_7"],
+            json!({"type": "unavailable", "reason": "error"})
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failing_classifier_call_is_unavailable_and_not_retried() {
+        let (base, seen) = safeguards_openai_stub(
+            SessionAnswer::ToolCall,
+            ClassifierAnswer::Status(StatusCode::INTERNAL_SERVER_ERROR),
+        )
+        .await;
+        let gw = safeguards_gw(&base, Some("claude-sonnet-5"), None);
+        let res = post_messages(gw, &safeguards_request(false)).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let v = body_json(res).await;
+        assert_eq!(
+            v["safeguard_results"][0]["status"]["tool_uses"]["call_7"],
+            json!({"type": "unavailable", "reason": "error"})
+        );
+        assert_eq!(
+            seen.lock().await.len(),
+            2,
+            "one attempt: the classifier call is not retried"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_slow_classifier_times_out_per_id_on_the_turn() {
+        let (base, _seen) = safeguards_openai_stub(
+            SessionAnswer::ToolCall,
+            ClassifierAnswer::Slow(verdicts_json("call_7", false, "too late")),
+        )
+        .await;
+        let gw = safeguards_gw(&base, Some("claude-sonnet-5"), Some(1));
+        let res = post_messages(gw, &safeguards_request(false)).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let v = body_json(res).await;
+        assert_eq!(
+            v["safeguard_results"][0]["status"]["tool_uses"]["call_7"],
+            json!({"type": "unavailable", "reason": "timeout"})
+        );
+    }
+
+    #[tokio::test]
+    async fn without_a_review_route_a_safeguards_turn_relays_as_before() {
+        // No `[safeguards]` block: the feature is off — the request keeps
+        // today's shape, with no verdicts and no classifier call.
+        let (base, seen) = safeguards_openai_stub(
+            SessionAnswer::ToolCall,
+            ClassifierAnswer::Text(verdicts_json("call_7", false, "unused")),
+        )
+        .await;
+        let gw = safeguards_gw(&base, None, None);
+
+        let res = post_messages(gw.clone(), &safeguards_request(false)).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let v = body_json(res).await;
+        assert_eq!(v["content"][0]["type"], "tool_use");
+        assert!(v.get("safeguard_results").is_none());
+
+        let res = post_messages(gw, &safeguards_request(true)).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let events = sse_events(&body_string(res).await);
+        let (_, delta) = events
+            .iter()
+            .rev()
+            .find(|(name, _)| name == "message_delta")
+            .expect("message_delta emitted");
+        assert!(delta["delta"].get("safeguard_results").is_none());
+        assert_eq!(
+            seen.lock().await.len(),
+            2,
+            "two session calls, zero classifier calls"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_anthropic_spec_review_route_is_called_directly_with_the_model_remapped() {
+        let (session_base, session_seen) = safeguards_openai_stub(
+            SessionAnswer::ToolCall,
+            ClassifierAnswer::Text(verdicts_json("call_7", false, "unused")),
+        )
+        .await;
+
+        // The classifier route: an Anthropic-spec provider at /v1/messages.
+        let cls_seen: Arc<tokio::sync::Mutex<Vec<Value>>> =
+            Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let rec = cls_seen.clone();
+        let cls_stub = axum::Router::new()
+            .route(
+                "/v1/messages",
+                post(move |body: Bytes| {
+                    let rec = rec.clone();
+                    async move {
+                        let v: Value = serde_json::from_slice(&body).unwrap();
+                        rec.lock().await.push(v);
+                        Json(json!({
+                            "id": "msg_cls", "type": "message", "role": "assistant",
+                            "model": "claude-haiku-4-5",
+                            "content": [{"type": "text",
+                                "text": verdicts_json("call_7", false, "reviewed")}],
+                            "stop_reason": "end_turn",
+                            "usage": {"input_tokens": 9, "output_tokens": 4}
+                        }))
+                    }
+                }),
+            )
+            .into_make_service();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cls_addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, cls_stub).await.unwrap() });
+
+        let cfg_text = format!(
+            r#"
+[server]
+listen = "127.0.0.1:8710"
+
+[providers.zen-go]
+spec = "openai"
+base_url = "{session_base}"
+api_key = "k"
+
+[providers.zen]
+spec = "anthropic"
+base_url = "http://{cls_addr}"
+api_key = "k"
+
+[routes."claude-sonnet-5"]
+provider = "zen-go"
+model = "deepseek-v4-flash"
+
+[routes.classifier]
+provider = "zen"
+model = "claude-haiku-4-5"
+
+[safeguards]
+review_route = "classifier"
+"#
+        );
+        let gw = Arc::new(Gateway::new(Arc::new(
+            toml::from_str::<Config>(&cfg_text).unwrap(),
+        )));
+        let res = post_messages(gw, &safeguards_request(false)).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let v = body_json(res).await;
+        assert_eq!(
+            v["safeguard_results"][0]["status"]["tool_uses"]["call_7"]["outcome"],
+            "not_flagged"
+        );
+        assert_eq!(
+            v["safeguard_results"][0]["status"]["tool_uses"]["call_7"]["explanation"],
+            "reviewed"
+        );
+
+        // The review call went to the classifier route — an Anthropic-spec
+        // provider, hit directly at /v1/messages with only the model remapped.
+        let reqs = cls_seen.lock().await;
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0]["model"], "claude-haiku-4-5");
+        assert!(reqs[0]["system"]
+            .as_str()
+            .unwrap()
+            .contains("tool-use safety classifier"));
+        assert!(reqs[0].get("tools").is_none());
+        assert!(reqs[0].get("safeguards").is_none());
+        // The session stub saw only the session turn.
+        assert_eq!(session_seen.lock().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_passthrough_turn_carries_safeguards_and_native_verdicts_untouched() {
+        // An Anthropic-spec upstream that records what it saw and answers with
+        // its OWN `safeguard_results` — the provider ran the review natively.
+        type Seen = Arc<tokio::sync::Mutex<Vec<(Option<String>, Value)>>>;
+        let seen: Seen = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let rec = seen.clone();
+        let stub = axum::Router::new()
+            .route(
+                "/v1/messages",
+                post(move |headers: HeaderMap, body: Bytes| {
+                    let rec = rec.clone();
+                    async move {
+                        let v: Value = serde_json::from_slice(&body).unwrap();
+                        let beta = headers
+                            .get("anthropic-beta")
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_string);
+                        rec.lock().await.push((beta, v));
+                        Json(json!({
+                            "id": "msg_native", "type": "message", "role": "assistant",
+                            "model": "claude-sonnet-4-5",
+                            "content": [{"type": "tool_use", "id": "call_9",
+                                         "name": "Bash", "input": {"command": "ls"}}],
+                            "stop_reason": "tool_use",
+                            "safeguard_results": [{
+                                "type": "dangerous_tool_use",
+                                "status": {"type": "available", "tool_uses": {
+                                    "call_9": {"type": "evaluated", "outcome": "not_flagged",
+                                               "explanation": "native"}
+                                }}
+                            }],
+                            "usage": {"input_tokens": 5, "output_tokens": 2}
+                        }))
+                    }
+                }),
+            )
+            .into_make_service();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, stub).await.unwrap() });
+
+        let cfg_text = format!(
+            r#"
+[server]
+listen = "127.0.0.1:8710"
+
+[providers.zen]
+spec = "anthropic"
+base_url = "http://{addr}"
+api_key = "k"
+
+[routes."claude-sonnet-5"]
+provider = "zen"
+model = "claude-sonnet-4-5"
+
+[safeguards]
+review_route = "claude-sonnet-5"
+"#
+        );
+        let gw = Arc::new(Gateway::new(Arc::new(
+            toml::from_str::<Config>(&cfg_text).unwrap(),
+        )));
+        let request = safeguards_request(false);
+        let res = post_messages(gw, &request).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let v = body_json(res).await;
+        // The provider's own verdicts are relayed untouched.
+        assert_eq!(v["id"], "msg_native");
+        assert_eq!(
+            v["safeguard_results"][0]["status"]["tool_uses"]["call_9"]["explanation"],
+            "native"
+        );
+
+        // The provider saw the protocol intact: `safeguards` verbatim and the
+        // beta header; one upstream call — the provider reviewed.
+        let reqs = seen.lock().await;
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(
+            reqs[0].0.as_deref(),
+            Some("dangerous-tool-use-2026-09-03"),
+            "anthropic-beta reaches the provider"
+        );
+        assert_eq!(reqs[0].1["safeguards"], request["safeguards"]);
+        assert_eq!(reqs[0].1["model"], "claude-sonnet-4-5");
+    }
+
+    #[tokio::test]
+    async fn the_live_search_loop_stamps_the_final_turns_verdicts() {
+        // Iteration 0 is a gateway-executed web_search (server_tool_use, not a
+        // client action); iteration 1 is a client Bash call — the one the
+        // review judges. The verdicts ride the loop's single terminating delta.
+        let seen: Arc<tokio::sync::Mutex<Vec<Value>>> =
+            Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let rx = seen.clone();
+        let stub = axum::Router::new()
+            .route(
+                "/v1/chat/completions",
+                post(move |body: Bytes| {
+                    let rx = rx.clone();
+                    async move {
+                        let v: Value = serde_json::from_slice(&body).unwrap();
+                        let session_calls = {
+                            let mut seen = rx.lock().await;
+                            seen.push(v.clone());
+                            seen.iter().filter(|r| !is_classifier_request(r)).count()
+                        };
+                        if is_classifier_request(&v) {
+                            return Json(json!({
+                                "id": "c-cls", "object": "chat.completion", "model": "m-x",
+                                "choices": [{"index": 0, "finish_reason": "stop",
+                                    "message": {"role": "assistant",
+                                        "content": verdicts_json("call_bash", false, "safe")}}],
+                                "usage": {"prompt_tokens": 12, "completion_tokens": 8}
+                            }))
+                            .into_response();
+                        }
+                        let sse = if session_calls == 1 {
+                            format!(
+                                "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+                                json!({"id":"c1","choices":[{"index":0,"finish_reason":null,
+                                    "delta":{"tool_calls":[{"index":0,"id":"call_ws",
+                                        "type":"function","function":{"name":"web_search",
+                                            "arguments":"{\"query\":\"rust gateway\"}"}}]}}]}),
+                                json!({"id":"c1","choices":[{"index":0,"delta":{},
+                                    "finish_reason":"tool_calls"}],
+                                    "usage":{"prompt_tokens":10,"completion_tokens":5}})
+                            )
+                        } else {
+                            format!(
+                                "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+                                json!({"id":"c2","choices":[{"index":0,"finish_reason":null,
+                                    "delta":{"tool_calls":[{"index":0,"id":"call_bash",
+                                        "type":"function","function":{"name":"Bash",
+                                            "arguments":"{\"command\":\"ls\"}"}}]}}]}),
+                                json!({"id":"c2","choices":[{"index":0,"delta":{},
+                                    "finish_reason":"tool_calls"}],
+                                    "usage":{"prompt_tokens":20,"completion_tokens":3}})
+                            )
+                        };
+                        axum::response::Response::builder()
+                            .status(200)
+                            .header("content-type", "text/event-stream")
+                            .body(Body::from(sse))
+                            .unwrap()
+                    }
+                }),
+            )
+            .into_make_service();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, stub).await.unwrap() });
+
+        let cfg_text = format!(
+            r#"
+[server]
+listen = "127.0.0.1:8710"
+
+[providers.openai_up]
+spec = "openai"
+base_url = "http://{addr}"
+api_key = "k"
+
+[routes."claude-sonnet-5"]
+provider = "openai_up"
+model = "deepseek-v4-flash"
+
+[search]
+provider = "exa"
+api_key = "test-key"
+
+[safeguards]
+review_route = "claude-sonnet-5"
+"#
+        );
+        let cfg: Config = toml::from_str(&cfg_text).unwrap();
+        let mut gw = Gateway::new(Arc::new(cfg));
+        gw.search = Some(Arc::new(crate::search::SearchManager::new(Some(Box::new(
+            MockSearch,
+        )))));
+        let mut request = safeguards_request(true);
+        request["tools"] = json!([
+            {"type": "web_search_20250305", "name": "web_search"},
+            {"name": "Bash", "description": "run a shell command",
+             "input_schema": {"type": "object",
+                 "properties": {"command": {"type": "string"}}}}
+        ]);
+        let res = post_messages(Arc::new(gw), &request).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let events = sse_events(&body_string(res).await);
+        let (_, delta) = events
+            .iter()
+            .rev()
+            .find(|(name, _)| name == "message_delta")
+            .expect("message_delta emitted");
+        assert_eq!(delta["delta"]["stop_reason"], "tool_use");
+        let tool_uses = &delta["delta"]["safeguard_results"][0]["status"]["tool_uses"];
+        assert_eq!(tool_uses["call_bash"]["outcome"], "not_flagged");
+        assert!(
+            tool_uses.get("call_ws").is_none(),
+            "the gateway-executed search is a server_tool_use, never classified: {tool_uses}"
+        );
     }
 }
