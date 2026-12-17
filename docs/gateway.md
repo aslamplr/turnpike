@@ -107,10 +107,16 @@ Every POST handler funnels into `forward(gw, path, family, headers, body)`:
 9. **Spec decision.** Compare `provider.spec` to the path family:
 
    - **Equal specs → passthrough.** The `model` field is rewritten to the
-     upstream id (the *only* mutation in this path), the provider key and
-     static `extra_headers` are injected, and the request is forwarded to
-     `{base_url}/{path}`. The response is streamed straight back via
-     `turnpike_response`, headers minus hop-by-hop framing and `content-length`.
+     upstream id (the *only* mutation on the request in this path), the
+     provider key and static `extra_headers` are injected, and the request is
+     forwarded to `{base_url}/{path}`. The response is streamed straight back
+     via `turnpike_response`, headers minus hop-by-hop framing and
+     `content-length`. The one conditional exception is on the **response**:
+     an Auto mode turn (`safeguards` carried on the request) on a gateway with
+     `[safeguards] review_route` configured enters `passthrough_review`, where
+     native `safeguard_results` are forwarded byte-for-byte and only a
+     provider that returned none gets turnpike's verdicts stamped in — see
+     [Auto mode checks](#auto-mode-checks).
    - **Anthropic family + OpenAI spec → bridge.** `bridge()` takes over; this
      is the whole translation path, described in [bridge.md](bridge.md) and
      [search.md](search.md).
@@ -142,7 +148,7 @@ with and without brackets and ports. `[::1]:8710` parses.
 drops hop-by-hop headers (connection, keep-alive, proxy-*, te, trailer,
 transfer-encoding, upgrade), plus `host`, `content-length`, `authorization`,
 `x-api-key`, `cookie`, `expect`, and `accept-encoding`. It keeps protocol
-headers like `anthropic-version` and `content-type`.
+headers like `anthropic-version`, `anthropic-beta`, and `content-type`.
 
 The `accept-encoding` strip earns its own comment in the code: turnpike's reqwest
 (cloned with `default-features = false`) only decompresses what *it* negotiates,
@@ -161,7 +167,35 @@ skipped, not fatal.
 On the **response** side, `turnpike_response` copies only safe headers back
 (stripping hop-by-hop and `content-length`) and streams the body through
 `Body::from_stream` — no buffering. Non-JSON 2xx bodies are forwarded as-is;
-the bridge handles upstream errors itself (see [bridge.md](bridge.md)).
+the bridge handles upstream errors itself (see [bridge.md](bridge.md)). An Auto
+mode turn with `[safeguards] review_route` configured takes `passthrough_review`
+instead (non-streaming: `stamp_review`; streaming: `passthrough_stream_review`)
+— see the section below.
+
+## Auto mode checks
+
+Claude Code / Claude Desktop in Auto mode ask the provider to review the
+pending `tool_use` calls and return `safeguard_results`. The trigger is the
+**top-level `safeguards` field**, not the `anthropic-beta` header — a Claude
+session keeps sending the beta value after it leaves Auto mode. The full
+client-facing contract (verdict schema, per-path behavior, fail-soft rules, the
+diagnostic-report walkthrough) is in
+[anthropic-compat.md](anthropic-compat.md#auto-mode-checks-the-safeguards-protocol);
+the bridge-side hooks are in
+[bridge.md](bridge.md#auto-mode-checks-the-safeguards-reviewer).
+
+On passthrough the **provider behind the gateway** runs the review and its
+native `safeguard_results` are forwarded byte-for-byte (native verdicts win).
+With `[safeguards] review_route` configured, a provider that returned none is
+where turnpike steps in: `passthrough_review` buffers the non-streaming body
+(or `passthrough_stream_review` scans the SSE stream event by event), holds
+only the terminating `message_delta`, classifies the message's `tool_use`
+blocks, and stamps turnpike's review into it. Requests without `safeguards`
+never enter this path. Every event other than that `message_delta` is forwarded
+as the exact bytes it arrived as; unparseable SSE or a frame over the 8 MiB
+buffer cap fails open to raw byte-forwarding, and a non-streaming body-read
+failure before any byte reached the client is a retryable `502` eligible for
+failover.
 
 ## Error shapes
 

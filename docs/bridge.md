@@ -57,6 +57,18 @@ function schema the model can call:
 The gateway then intercepts those calls and executes them itself — see
 [search.md](search.md).
 
+**Deferred tool loading (Claude Code, Ollama #19578).** A tool declaration
+with `defer_loading: true` is still forwarded to the upstream as a normal
+function tool — the bridge ignores the flag rather than filtering the tool, so
+every declared tool remains callable. A server-side `tool_search_tool_*`
+declaration is skipped: the provider would execute the search, which the
+bridge cannot do, and the deferred tools are already declared. A
+`tool_reference` block inside a `tool_result` renders as the
+`[tool_reference]` marker (the tool's definition is already in `tools`). A
+`tool_search_tool_result` block in replayed history becomes a `role: "tool"`
+message naming the loaded tools (`- <name>` per line), keeping the paired
+`server_tool_use` `tool_calls` entry from being orphaned upstream.
+
 `tool_choice` is mapped by `map_tool_choice`: `auto → "auto"`, `none →
 "none"`, `any → "required"`, `tool → {"type":"function","function":{"name":…}}`.
 Then a guard drops it entirely when the tools list ends up empty or when it is
@@ -106,9 +118,11 @@ distinguishable on the wire.
 
 `map_finish(finish, has_tools)`:
 
+- `"length"` → `"max_tokens"` — outranks `has_tools`: a length-limited turn's
+  tool calls are cut off mid-input, and reporting `tool_use` would tell the
+  client to execute a truncated call (Ollama #20571),
 - `has_tools` (any tool_use in the content) → `"tool_use"` — even if the
   provider said `stop`, a tool call is pending execution,
-- `"length"` → `"max_tokens"`,
 - `"stop"` or missing → `"end_turn"`.
 
 Message ids come from `new_message_id()` (`msg_<hex>`, derived from
@@ -131,7 +145,8 @@ the upstream's numeric call `index` to the Anthropic block index.
 ```
 message_start
 content_block_start / content_block_delta / content_block_stop
-  (repeated per block, in thinking → text → tool_use order)
+  (repeated per block, in order: thinking → text → tool_use —
+   a late reasoning span opens a fresh thinking block)
 message_delta  (stop_reason + usage)
 message_stop
 error             (terminal: a failure after streaming began ends the stream with it)
@@ -155,8 +170,10 @@ status-derived `type` (`anthropic_error_type` — `500..=599 → api_error`,
 
 - `message_start` is emitted once on the first chunk, carrying the locally
   estimated `input_tokens` (from `estimate_tokens`) and `output_tokens: 0`.
-- `reasoning_content` deltas open a `thinking` block (closing any open text
-  block); text deltas open a `text` block (closing any open thinking block).
+- `reasoning_content` deltas open a `thinking` block — closing whatever block
+  is open (text or a tool call) first, so a late reasoning span after text or
+  tool_use is a new thinking block with the next index (Ollama #19110) — and
+  text deltas open a `text` block (closing an open thinking or tool block).
 - A **new** tool call by OpenAI index closes whatever block is open and opens
   a `tool_use` block; subsequent fragments for the same index accumulate as
   `input_json_delta` `partial_json`. Tool-call `arguments` arrive split across
@@ -167,7 +184,8 @@ status-derived `type` (`anthropic_error_type` — `500..=599 → api_error`,
   `finish()` closes the open block and emits `message_delta`/`message_stop`
   with the local estimate — idempotent, so a second call is a no-op.
 - `finish_reason` maps through `map_finish` (tool presence computed from the
-  open tools map).
+  open tools map — a client `tool_use` only; a gateway-executed
+  `server_tool_use` does not count).
 
 The pipe is a `futures::Stream` chain: upstream chunks → `process` →
 `filter_map` of `Event` → `stream::iter`, streamed back as
@@ -224,7 +242,10 @@ Anthropic contract makes the response depend on what the request asked for:
   deltas is still detected. The cost is that the model generates a few tokens
   past the sequence, bounded by `max_tokens`. A sequence spanning two adjacent
   *text blocks* is not detected — the search is per block, and a bridged
-  answer is one block in practice.
+  answer is one block in practice. Once a hit fires, later reasoning, text and
+  tool-call deltas are ignored (the upstream keeps generating past the
+  never-forwarded stop), and held-back text that never opened a block is still
+  emitted when the block closes.
 - **Thinking blocks carry a synthetic `signature`.** The bridge synthesizes
   thinking from `reasoning_content`, so there is no real signature to carry;
   `synthetic_signature()` emits base64 of a SHA-256 over the block's own text,
@@ -234,3 +255,79 @@ Anthropic contract makes the response depend on what the request asked for:
 
 Both paths converge on the same translation functions above; only the framing
 differs. See [search.md](search.md) for the loop itself.
+
+## Auto mode checks (the safeguards reviewer)
+
+In Auto mode a Claude client sends a top-level `safeguards` field and expects
+`safeguard_results` keyed by its `tool_use` ids back. A bridged route cannot
+relay that protocol — `request_to_openai` has no slot for `safeguards` (it is
+dropped like `metadata`), and every response field the bridge emits is
+synthesized. With `[safeguards] review_route` configured, turnpike runs the
+review itself: `src/safeguards.rs` holds the pure half (detection, transcript
+clipping, classifier request, verdict parsing), `src/proxy.rs` the call and the
+injection points. The client-facing contract, verdict schema, fail-soft rules
+and per-path behavior are in
+[anthropic-compat.md](anthropic-compat.md#auto-mode-checks-the-safeguards-protocol).
+
+**Trigger.** `safeguards::requests_review` keys on a non-null top-level
+`safeguards` field — not on `anthropic-beta: dangerous-tool-use-2026-09-03`,
+which a session keeps sending after leaving Auto mode. With no `review_route`,
+the field is simply dropped and no verdicts are emitted (today's behavior).
+
+**Classifier request.** `classifier_request` builds a plain Anthropic Messages
+request — system = the classifier prompt plus the client's `safeguards` value
+verbatim; one user message = the clipped transcript + the pending `tool_use`
+blocks as exact JSON; `temperature: 0`, `max_tokens: 4096`, no `tools`, no
+`safeguards` (no recursion). `classify_via_review_route` sends it as a **leaf
+send**, deliberately not through `attempt_target`/`bridge` (which stamp their
+own reviews — borrowing them would recurse): an Anthropic-spec review route
+gets it through the same `passthrough_request` the spec-match path uses, an
+OpenAI-spec one through `request_to_openai` + `send_openai_chat`. Headers are
+only `content-type: application/json` plus the provider's own auth/extra
+headers, never the caller's credentials. **Single attempt**, bounded by
+`[safeguards] timeout_secs` (default 30), reply cap `REVIEW_BODY_LIMIT` (4 MiB).
+
+**Transcript clipping** (`clip_transcript`): each line is clipped to 2,000
+chars, the total budget is 24,000 chars (oldest turns drop first, the opening
+line is kept, the cut is marked), and tool outputs (`tool_result`,
+`web_search_tool_result`) are replaced by a `[tool output omitted]` marker
+rather than sent — they are the untrusted input a prompt injection could ride
+into the classifier, the same boundary `format_results()` draws for search
+results. Thinking blocks are dropped.
+
+**Injection points.**
+
+- **Non-streaming (single-shot and buffered search loop):** after
+  `response_to_anthropic`, `stamp_nonstream_review` → `stamp_review` collects
+  the assembled response's `tool_use` blocks (`pending_tool_uses`; never
+  `server_tool_use`) and stamps `safeguard_results` at the top level.
+- **Streaming single-shot (`bridged_stream_response`):** with review mode on,
+  the `StreamConverter` is built `.defer_finish(true).capture_tool_uses(true)`.
+  Blocks stream immediately; the converter holds the terminating events until
+  the upstream is done, `emitted_tool_uses()` returns the client `tool_use`
+  blocks it emitted (`server_tool_use` excluded), `set_safeguard_results` puts
+  the envelope into the delta, and `finish_message` emits the terminating
+  `message_delta` + `message_stop`. Only that final delta waits on the call. A
+  stream that already emitted its terminal `error` event emits nothing after
+  it (no results are stamped).
+- **Live search loop:** the same hooks (`defer_finish`, `capture_tool_uses`);
+  at the end of the loop the review runs on the final iteration's client tool
+  calls (`final_tools`) and the stamped terminating events are emitted. The
+  `server_tool_use` trace blocks are the gateway's own searches, never
+  classified.
+
+**Envelope and fail-soft** (`review_envelope` → `safeguards_review`): a turn
+with no pending calls gets `available` with an empty `tool_uses` map without a
+classifier call (`review_envelope` is the single home of that branch); every
+other outcome comes from `safeguards_review` — `available` on parsed verdicts,
+per-id `unavailable` (`error` / `timeout`) on a runtime or timeout failure,
+`status: {"type": "unsupported"}` on a configuration denial. The envelope
+shapes and the full fail-soft rules live in
+[anthropic-compat.md](anthropic-compat.md#auto-mode-checks-the-safeguards-protocol);
+on a normal message turn the field is never omitted once the client asked, and
+every path answers `200` — the review never turns a turn into a 5xx. A turn
+that ends in a terminal `error` event or a non-message passthrough body emits
+nothing to stamp (forwarded/ended untouched). turnpike never emits Anthropic's
+`truncated` verdict. The doctor's `safeguards-review` check warns when bridged
+routes exist with no review route configured, or when the named route does not
+resolve.

@@ -147,6 +147,85 @@ Anthropic puts the true count in `message_start`. The SDKs merge deltas via
 logs usage at `message_start` will under-count. This is documented behavior in
 [bridge.md](bridge.md), not a bug.
 
+## Auto mode checks (the `safeguards` protocol)
+
+Claude Code and Claude Desktop in **Auto mode** ask the provider behind the
+gateway to review actions before they run. The client sends
+`anthropic-beta: dangerous-tool-use-2026-09-03` and a top-level `safeguards`
+field carrying the session context (permission mode, rules, cwd), and expects
+`safeguard_results` keyed by the response's `tool_use` ids back — in the `delta`
+of the terminating `message_delta` for a stream, at the top level for a
+non-streaming response. Anthropic's gateway documentation says the provider
+normally runs this review itself; a gateway that breaks the protocol makes the
+session fall back to Claude Code's built-in check, which **ends on 2027-02-16**.
+
+Verdict envelope (the shape two independent implementations agree on —
+LiteLLM's PR #45600 and omlx's PR #6279 — and what turnpike emits):
+
+```json
+[{
+  "type": "dangerous_tool_use",
+  "status": {
+    "type": "available",
+    "tool_uses": {
+      "<tool_use_id>": {"type": "evaluated", "outcome": "not_flagged", "explanation": "…"}
+    }
+  }
+}]
+```
+
+Per-id failures are `{"type": "unavailable", "reason": "error" | "timeout"}`
+inside the same `available` envelope; a hard configuration denial is
+`{"type": "dangerous_tool_use", "status": {"type": "unsupported"}}`.
+
+**What turnpike does.** The trigger is the **`safeguards` field**, not the beta
+header — a session keeps sending the beta value after it leaves Auto mode.
+Behavior is opt-in: with no `[safeguards] review_route` configured nothing
+changes and the client shows its built-in-check notice.
+
+| Path | `review_route` set | No `review_route` |
+| --- | --- | --- |
+| **Passthrough**, provider returns native `safeguard_results` | Forwarded byte-for-byte (native verdicts win) | Forwarded byte-for-byte |
+| **Passthrough**, provider returns none | turnpike stamps its own review: top level (non-stream) or into the final `message_delta`'s `delta` (stream). Every other event is forwarded as the exact bytes it arrived as | Forwarded byte-for-byte — no verdicts |
+| **Bridge** | `safeguards` is dropped by the translation; turnpike classifies the pending `tool_use` blocks through the review route and stamps the envelope (top level / final `message_delta`) | `safeguards` dropped, no verdicts — fallback |
+
+The review route may be any configured route — Anthropic- or OpenAI-spec (the
+classifier request rides the bridge) and may be the session's own route.
+`server_tool_use` blocks (gateway-executed web searches) are never classified;
+only client `tool_use` blocks are. The passthrough stream transform fails open:
+an unparseable event or a frame over the 8 MiB buffer cap flips the remainder of
+the stream to untouched byte-forwarding, and a non-streaming body-read failure
+before any byte reached the client is an ordinary retryable 502.
+
+**Fail-soft rules** (a review failure never fails the agent's turn):
+
+| Condition | What the client sees |
+| --- | --- |
+| Classifier transport error, non-2xx, unparseable or oversized (>4 MiB) reply, garbled verdicts, or an id the reply skipped | Per-id `unavailable`, `reason: "error"` |
+| Classifier call exceeds `timeout_secs` (default 30) | Per-id `unavailable`, `reason: "timeout"` |
+| `review_route` does not resolve, resolves to no enabled target, its provider key is unresolvable, or the classifier answers `401` | `status: {"type": "unsupported"}` |
+| Turn has no pending `tool_use` blocks | `available` with an empty `tool_uses` map (the field still rides; the classifier is not called, so a misconfigured `review_route` is not reported on such a turn) |
+
+turnpike never answers a review failure with a 5xx, and on a normal message
+turn it never omits `safeguard_results` once the field was sent (an omission
+permanently flips the session to the local fallback). A non-message
+passthrough body (non-JSON, or JSON with no `content`) is forwarded untouched,
+and a stream already ended by a terminal `error` event emits nothing after it
+— those paths have no message to stamp. turnpike emits `evaluated` and
+`unavailable` per-id verdicts and the `unsupported` envelope; it does not emit
+Anthropic's `truncated` verdict. Blocks stream immediately — only the
+terminating `message_delta` waits for the classifier call.
+
+**Diagnostic report.** To confirm a session is getting verdicts through the
+gateway: in Claude Code/Desktop, **Help → Troubleshooting → Generate Diagnostic
+Report**, and look for the `cli_api_auto_mode_server_check` entries — lines
+with `state: verdict` are checks that ran through the gateway and came back
+with a verdict; the built-in-fallback notice corresponds to the gateway not
+answering them. `turnpike doctor`'s `safeguards-review` check warns when
+bridged routes exist and no review route is configured (or the named one does
+not resolve). End-to-end this needs a real Auto mode session — the probe does
+not send `safeguards` requests.
+
 ## Resolved divergences
 
 Nine divergences and one doc correction were recorded here on 2026-10-07. All
@@ -322,9 +401,11 @@ provider, not the gateway.
 ## What this does not cover
 
 - **Passthrough** (Anthropic-spec client → Anthropic-spec provider) was not
-  reachable: every route in the probed config bridges. The passthrough path only
-  rewrites `model` and injects auth, so it is structurally simpler than the
-  bridge, but it is unverified here.
+  reachable: every route in the probed config bridges. The request side only
+  rewrites `model` and injects auth and the response side is byte-for-byte,
+  except for the opt-in Auto mode review stamp described above (inline tests,
+  not probed here); it is structurally simpler than the bridge, but it is
+  unverified here.
 - **The reverse bridge** (OpenAI client → Anthropic-spec provider) is a `400` by
   design and needs an Anthropic-spec provider to exercise.
 - **Failover** — covering it would need a broken primary; the probed config's
@@ -334,6 +415,10 @@ provider, not the gateway.
   iteration from the upstream, so the check exercises the live path.
 - **Claude Desktop's own rendering** of the search trace and the model picker is
   not exercised; this probe is HTTP-level only.
+- **Auto mode checks** — the probe does not send `safeguards` requests; the
+  protocol's per-path behavior (bridge stamping, passthrough conditional
+  injection, native-verdict pass-through, fail-soft envelopes) is covered by
+  inline router tests against stub upstreams in `src/proxy.rs`.
 
 ## See also
 

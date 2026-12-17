@@ -11,7 +11,8 @@ integration (Ollama's `internal/proxy/claude_desktop.go`, `middleware/anthropic.
 Anthropic- and OpenAI-spec clients (Claude Code, Claude Desktop, SDKs) talk to a single
 loopback HTTP endpoint (`127.0.0.1:8710`). The gateway resolves the requested `model` from
 `config.toml`, then forwards to any OpenAI- or Anthropic-compatible upstream provider.
-It rewrites **only the `model` JSON field** on passthrough, and streams responses by default.
+It rewrites **only the `model` JSON field** on passthrough — the single conditional exception is
+the Auto mode review below — and streams responses by default.
 
 The design documentation lives in `docs/` (see the module map entry for `src/proxy.rs`).
 
@@ -55,6 +56,7 @@ cargo test        # inline #[cfg(test)] modules per file
 - `src/proxy.rs` — the HTTP server. **The one place everything meets: `forward()`** builds the request pipeline; `bridge()` runs the agentic search middleware.
 - `src/translate/mod.rs` — Anthropic↔OpenAI request/response translation (edges only: system↔system, thinking↔reasoning_content, tool_use↔tool_calls, tool_result↔role:"tool", images↔image_url, `tool_choice` mapping).
 - `src/translate/stream.rs` — `StreamConverter`: stateful OpenAI SSE→Anthropic SSE (thinking_delta, fragmented tool-call args→`input_json_delta`, real usage from the final choices-less chunk split via `split_usage`, idempotent `finish()`, and the terminal `error` event that ends a stream whose upstream failed after streaming began).
+- `src/safeguards.rs` — Auto mode checks (the `safeguards` protocol): pure half only — `requests_review`, `pending_tool_uses`, `tool_use_block`, `clip_transcript` (tool outputs excluded), `classifier_request`, `parse_verdicts`, the `available`/`unsupported`/`unavailable` envelope builders. The classifier call and the injection points live in `src/proxy.rs` (`safeguards_review`, `classify_via_review_route`, `review_envelope`, `stamp_nonstream_review`, `passthrough_review`).
 - `src/search/mod.rs` — `SearchProvider` trait + `ExaSearch` / `SearxSearch` implementations; `SearchManager::from_config` (exa needs an API key, searxng/searx keyless).
 - `src/models.rs` — `turnpike models --provider <id>`: asks the provider's own `GET /v1/models` with the same key resolution and header injection the proxy uses (`proxy::inject_auth` / `provider_extra_headers`), parses both the Anthropic and OpenAI list shapes, and prints the ids. The desktop Settings model picker drives it with `--json`.
 - `src/launch/claude_code.rs` — finds/installs the `claude` binary, spawns it with env vars routing every model tier to one route id.
@@ -85,12 +87,39 @@ cargo test        # inline #[cfg(test)] modules per file
   the provider's spec, forward byte-for-byte (model remap + auth injection only). If the client
   is Anthropic-family and the provider is OpenAI-spec, **bridge** (translate). The reverse —
   OpenAI client → Anthropic-spec provider — is deliberately not implemented and returns 400.
+  The one conditional exception to byte-for-byte is the Auto mode review below.
+- **Auto mode checks (the safeguards reviewer)** (`src/safeguards.rs` + `src/proxy.rs`): a
+  Claude client in Auto mode sends a top-level `safeguards` field and expects
+  `safeguard_results` keyed by its `tool_use` ids (in the terminating `message_delta`'s delta
+  when streaming, top level otherwise). **Keyed on the `safeguards` field, not the
+  `anthropic-beta` header** (a session keeps sending the beta after leaving Auto mode). Opt-in:
+  no `[safeguards] review_route` → behavior is unchanged (bridged turns drop the field and get
+  no verdicts; `doctor`'s `safeguards-review` lint warns when bridged routes exist without one).
+  Bridged turns with a review route: `classify_via_review_route` is a **leaf send** (not
+  `attempt_target`/`bridge` — those stamp reviews, so borrowing them would recurse), single
+  attempt, `timeout_secs` (default 30) cap, review route may be any route (OpenAI-spec rides
+  the bridge). Streaming stamps ride `StreamConverter`'s `.defer_finish(true)` +
+  `.capture_tool_uses(true)` → `emitted_tool_uses()` → `set_safeguard_results` →
+  `finish_message`; non-streaming stamps top level via `stamp_nonstream_review`; the live
+  search loop stamps after the loop (`server_tool_use` never classified). Passthrough:
+  `passthrough_review` — native non-null `safeguard_results` are forwarded **byte-for-byte**
+  (native wins), none at all → `stamp_review` / `passthrough_stream_review` stamps turnpike's
+  (non-stream top level; stream only the final `message_delta`, all other events raw bytes;
+  parse trouble or >8 MiB frame flips to raw byte-forwarding; a non-stream body-read failure
+  before any bytes → retryable 502 eligible for failover). **Fail-soft**: never a 5xx from the
+  review, **never omit `safeguard_results`** once asked on a normal message turn (a no-pending
+  turn gets `available` with `{}`; a non-message passthrough body or a stream already ended by a
+  terminal `error` event has nothing to stamp); classifier error/timeout → per-id `unavailable`
+  (`error`/`timeout`); unresolvable route/target/key or 401 → `status: {"type":"unsupported"}`. Tool outputs
+  (`tool_result`/`web_search_tool_result`) never reach the classifier prompt — untrusted input,
+  same boundary as `format_results()`; transcript clipped 2,000 chars/line, 24,000-char budget,
+  opening kept. `truncated` is not emitted.
 - **Loopback-only security** (mirrors Ollama): non-loopback `Host` → 403, non-empty `Origin` that
   isn't loopback → 403. Client credentials, hop-by-hop headers, and `accept-encoding` are stripped
   before forwarding; the provider key is injected per request. 64 MiB body limit.
 - **Agentic search middleware**: only when `[search]` is configured (a `web_search` server tool
   alias is declared by the client) AND the request is bridged. turnpike executes the searches
-  itself in a bounded loop (`0..=max_loops`, default 5, tightened one-way by the tool's
+  itself in a bounded loop (`0..=max_loops`, default 10, tightened one-way by the tool's
   `max_uses`), appends `role:"tool"` results, relaxes a
   **forced** `tool_choice` (`"required"`, or a pin to `web_search`) to `"auto"` **before** the loop
   via `relax_forced_tool_choice()`, sums usage, and prefixes the final answer with
@@ -277,5 +306,6 @@ So when behavior changes, update the relevant `docs/*.md` too.
 ## Not implemented by design
 
 - OpenAI-family client → Anthropic-spec provider (reverse bridge) → HTTP 400.
-- Request-body rewriting beyond the `model` field on passthrough (and the full translation on bridge).
+- Request-body rewriting beyond the `model` field on passthrough (the Auto mode review's
+  conditional response stamp is the one exception) and the full translation on bridge.
 - Anything that listens outside loopback.

@@ -36,13 +36,14 @@ holding an example provider that read as a recommendation. Removing the write is
 what closed that; see [`default_config_text()`](#the-config-skeleton).
 
 
-## The four top-level tables
+## The five top-level tables
 
 ```toml
 [server]        # how the gateway listens
 [providers.*]   # upstream endpoints, one per id
 [routes.*]      # client-facing model id -> provider/model
 [search]        # agentic middleware (web search execution)
+[safeguards]    # Auto mode checks reviewer (optional)
 ```
 
 ### `[server]`
@@ -130,13 +131,29 @@ loop instead of forwarding the tool call to the client. See [search.md](search.m
 | `api_key` | none | Inline key; only Exa needs one. Same three-tier precedence as above, and same advice: prefer the store. |
 | `api_key_env` | none | Env var holding the key, e.g. `EXA_API_KEY`. |
 | `base_url` | `http://127.0.0.1:8080` | Base URL for providers without a cloud API (SearXNG). |
-| `max_loops` | `5` | Maximum middleware iterations per request, tightened one-way by a declared `web_search` tool's `max_uses`. |
+| `max_loops` | `10` | Maximum middleware iterations per request, tightened one-way by a declared `web_search` tool's `max_uses`. |
 
 If `provider` is set but the key can't be resolved (Exa), the middleware is
 disabled with a warning — server tools are then **dropped** from bridged
 requests, restoring the pass-through behavior. Key resolution is identical to
 the provider rule: env > store > inline; SearXNG needs none of them and defaults
 to loopback.
+
+### `[safeguards]`
+
+Auto mode checks: when a Claude client sends a request carrying the top-level
+`safeguards` field (Auto mode), turnpike runs the safety review itself — a
+classifier call through `review_route` — and returns the verdicts as
+`safeguard_results`, on bridged routes (whose provider cannot receive the
+protocol) and on passthrough turns whose provider returned none. Opt-in: with no
+`review_route`, behavior is unchanged and the client falls back to Claude Code's
+built-in check (which ends on 2027-02-16). Settled behavior in
+[anthropic-compat.md](anthropic-compat.md) and [bridge.md](bridge.md).
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `review_route` | none | Route id the classifier call goes through — any configured route, Anthropic- or OpenAI-spec (an OpenAI-spec route gets the classifier request through the bridge translation), including the session's own route. The call is a single direct attempt with its own timeout and reply cap, not the route's failover chain (mechanics in [bridge.md](bridge.md#auto-mode-checks-the-safeguards-reviewer)). A route that does not resolve or has no resolvable key makes a review with pending tool calls `unsupported`; a turn with no pending calls gets `available` with `{}` and no classifier call. |
+| `timeout_secs` | `30` | Wall-clock cap on one classifier call. Blocks stream immediately; only the turn-ending `message_delta` waits. A timed-out review is reported per tool call as `unavailable` (`timeout`), never as a turn failure. |
 
 ### `[[routes.<id>.target]]`
 

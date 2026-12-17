@@ -376,7 +376,7 @@ config:    /Users/aslam/.config/turnpike/config.toml
 listen:    127.0.0.1:8710
 providers: 2
 routes:    5
-search:    exa (max 5 loops)
+search:    exa (max 10 loops)
 ```
 
 A block that is present but cannot run — an `exa` engine with no resolvable key —
@@ -417,7 +417,7 @@ chance to disagree. `--json` is the real interface:
   ],
   "search": {
     "provider": "exa",
-    "max_loops": 5,
+    "max_loops": 10,
     "base_url": null,
     "running": true,
     "key": { "tier": "env EXA_API_KEY", "missing": false }
@@ -508,7 +508,7 @@ explains it. The rest of the list is advice.
 
 ### The check list
 
-The 30 checks, in the order they run — from "is there even a config" to "does
+The 31 checks, in the order they run — from "is there even a config" to "does
 the upstream answer":
 
 | # | Check | Reports |
@@ -537,12 +537,13 @@ the upstream answer":
 | 22 | `routes-affinity-shape` | `cache_affinity` set on a route where the pin cannot engage — the strategy is not `load-balance`, or there are fewer than 2 enabled targets. The key parses and is then ignored, which is the silent state this check exists to prevent. |
 | 23 | `routes-peak-hours` | Windows declared with neither `respect_peak_hours` nor `strategy = "peak-hours"` (parsed, then ignored); a peak-aware route with no enabled target declaring a window (it behaves exactly like `static`); or one with no second enabled target to switch to. Per target: `peak_days` excluding every weekday (the windows never apply) or set with no windows to gate. |
 | 24 | `base-url-shape` | Parses with `reqwest::Url`; warns when an Anthropic-spec `base_url` ends in `/v1`, since turnpike appends the spec path itself. |
-| 25 | `config-perms` | Warns if an inline key is present and `mode & 0o077 != 0`. |
-| 26 | `backups` | Whether a config backup exists yet. |
-| 27 | `launchers` | Claude Code on `PATH` / installed, and whether the Claude Desktop gateway profile is applied. |
-| 28 | `gateway-detected` | `GET /_health` on the configured gateway address, expecting 204 + `x-turnpike-gateway: 1`. |
-| 29 | `gateway-shadows-config` | Compares the running gateway's `/v1/models` route ids against this config and warns on divergence. |
-| 30 | `provider-reach` | Live-only. `GET` the cheap endpoint per provider with injected auth and an 8s timeout. Any HTTP response means reachable; **only** a 401/403 escalates, and then doctor asks before a billed call. |
+| 25 | `safeguards-review` | Whether `[safeguards] review_route` resolves (it is resolved through `resolve_route`, so a route with no enabled target or a naming typo warns). No route set while bridged routes exist warns: those sessions cannot carry the Auto mode review to their provider and fall back to Claude Code's built-in check, which ends on 2027-02-16. |
+| 26 | `config-perms` | Warns if an inline key is present and `mode & 0o077 != 0`. |
+| 27 | `backups` | Whether a config backup exists yet. |
+| 28 | `launchers` | Claude Code on `PATH` / installed, and whether the Claude Desktop gateway profile is applied. |
+| 29 | `gateway-detected` | `GET /_health` on the configured gateway address, expecting 204 + `x-turnpike-gateway: 1`. |
+| 30 | `gateway-shadows-config` | Compares the running gateway's `/v1/models` route ids against this config and warns on divergence. |
+| 31 | `provider-reach` | Live-only. `GET` the cheap endpoint per provider with injected auth and an 8s timeout. Any HTTP response means reachable; **only** a 401/403 escalates, and then doctor asks before a billed call. |
 
 ### Local probe vs live checks
 
@@ -599,7 +600,7 @@ Machine-readable, `--json`:
       "fix": "run `turnpike setup` → Keys, or export the env var shown below"
     }
   ],
-  "summary": { "warnings": 3, "failures": 0, "total": 30 }
+  "summary": { "warnings": 3, "failures": 0, "total": 31 }
 }
 ```
 

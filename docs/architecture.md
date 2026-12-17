@@ -22,7 +22,10 @@ ideas, ported:
    keep their own protocol; the gateway owns the wiring.
 2. **Byte-for-byte passthrough when specs match.** If the client and provider
    speak the same spec, the gateway touches only the `model` field and streams
-   the response straight back — no buffering, no translation.
+   the response straight back — no buffering, no translation. (One opt-in
+   exception: an Auto mode turn on a gateway with `[safeguards] review_route`
+   set may get turnpike's review verdicts stamped into the response — see
+   [anthropic-compat.md](anthropic-compat.md#auto-mode-checks-the-safeguards-protocol).)
 3. **Total conversion at the edges when they don't.** The Anthropic ↔ OpenAI
    translation happens once, at the request/response boundary. The middle of the
    request is native.
@@ -53,6 +56,7 @@ ideas, ported:
 | `src/translate/mod.rs` | Anthropic ↔ OpenAI request/response translation (non-streaming) |
 | `src/translate/stream.rs` | OpenAI SSE → Anthropic SSE state-machine converter |
 | `src/search/mod.rs` | `SearchProvider` trait, Exa and SearXNG implementations, result formatting |
+| `src/safeguards.rs` | Auto mode checks (`dangerous-tool-use-2026-09-03`): request detection, transcript clipping, classifier request building, verdict parsing (the pure half; the call and the injection points live in `src/proxy.rs`) |
 | `src/launch/claude_code.rs` | `turnpike launch claude-code`: env-var injection, binary discovery, installer |
 | `src/launch/claude_desktop.rs` | `turnpike launch claude-desktop`: gateway profile writer, backup/restore |
 | `src/main.rs` | CLI: `serve` / `launch` / `routes` |
@@ -74,7 +78,11 @@ ideas, ported:
 6. **Spec match** (`provider.spec == path family`): the `model` field is
    rewritten to the upstream id, the provider's key is injected, static
    `extra_headers` are appended, and the request is forwarded. The response
-   body is streamed straight back, headers minus hop-by-hop framing.
+   body is streamed straight back, headers minus hop-by-hop framing. One
+   conditional exception: a turn whose request carried `safeguards` while
+   `[safeguards] review_route` is configured may get turnpike's Auto mode
+   verdicts stamped in when the provider returned none (native verdicts are
+   forwarded byte-for-byte) — see [anthropic-compat.md](anthropic-compat.md).
 7. **Spec mismatch, Anthropic client → OpenAI provider**: the request is
    translated to chat-completions. If the agentic search middleware is active
    and the request declares a `web_search` tool, the closed loop runs (see
@@ -120,6 +128,9 @@ provider spec == path family   →  passthrough (rewrite model only)
 Anthropic family + OpenAI spec →  bridge (translate both directions)
 OpenAI family + Anthropic spec →  400 (direction not implemented yet)
 ```
+
+The passthrough row's one opt-in response-side exception is the Auto mode
+review stamp ([anthropic-compat.md](anthropic-compat.md#auto-mode-checks-the-safeguards-protocol)).
 
 The model remap itself happens before the spec decision: `resolve()` returns
 the upstream model id, and that id is what the provider actually sees.
