@@ -454,6 +454,36 @@ base_url = "http://localhost:8888"
         self.remove_scalar_keeping_comment(&["search"], "api_key")
     }
 
+    /// Set a scalar on `[safeguards]`, creating the table if absent and preserving
+    /// the line's decor.
+    pub fn set_safeguards_scalar(&mut self, key: &str, value: impl Into<Value>) -> Result<()> {
+        self.ensure_table("safeguards")?;
+        self.set_scalar(&["safeguards"], key, value)
+    }
+
+    /// Drop a `[safeguards]` scalar while keeping the comment that introduces it.
+    pub fn remove_safeguards_scalar_keeping_comment(&mut self, key: &str) -> bool {
+        self.remove_scalar_keeping_comment(&["safeguards"], key)
+    }
+
+    /// Remove the whole `[safeguards]` table.
+    ///
+    /// Like `remove_search`, check-free: the feature is opt-in and its absence is
+    /// always legal. The `#` comment introducing the header lives in the table's
+    /// decor and is dropped with it — the same accepted loss as `remove_search`.
+    pub fn remove_safeguards(&mut self) -> Result<()> {
+        let present = self
+            .doc
+            .get("safeguards")
+            .and_then(|s| s.as_table_like())
+            .is_some();
+        if !present {
+            anyhow::bail!("there is no [safeguards] table");
+        }
+        self.doc.remove("safeguards");
+        Ok(())
+    }
+
     /// Remove the whole `[search]` table.
     ///
     /// Deliberately check-free, unlike `remove_provider`: there is no
@@ -1067,29 +1097,46 @@ base_url = "http://localhost:8888"
         // the text is the only place the comment still exists.
         let orphan = self.comment_above(path, key);
 
+        // Read the key that follows the one being removed *before* removing it:
+        // that is the neighbour the comment should move to, so a comment above
+        // `review_route` ends up above `timeout_secs`, not above the table's
+        // first key. When the removed key is the last one, fall back to the
+        // table's first remaining key rather than dropping the comment — that
+        // is what the old first-key graft kept, and a test pins the survival.
+        let (after, first) = {
+            let Some(table) = self.table_mut(path) else {
+                return false;
+            };
+            let keys: Vec<String> = table.iter().map(|(k, _)| k.to_string()).collect();
+            let after = keys
+                .iter()
+                .position(|k| k == key)
+                .and_then(|i| keys.get(i + 1).cloned());
+            let first = keys.iter().find(|k| k.as_str() != key).cloned();
+            (after, first)
+        };
+
         let removed = self.table_mut(path).and_then(|t| t.remove(key));
         if removed.is_none() {
             return false;
         }
 
-        // Graft onto the next surviving key. When the removed key was the last
-        // one in the table there is no next key, and the comment is dropped:
-        // `TableLike` exposes no `decor_mut`, and re-attaching the lines to the
-        // table would only leave a dangling block of `#` above the next table
-        // header — the stray-comment case this method exists to prevent.
+        // Graft onto the target key's *key* decor (the text before the key,
+        // where a comment line belongs), never the value decor — the value's
+        // prefix renders between `=` and the value, and a comment there puts the
+        // value on the following line, which is invalid TOML.
         if let Some(orphan) = orphan {
-            let Some(table) = self.table_mut(path) else {
-                return true;
-            };
-            let next = table.iter().map(|(k, _)| k.to_string()).next();
-            if let Some(item) = next.as_deref().and_then(|n| table.get_mut(n)) {
-                if let Some(v) = item.as_value_mut() {
-                    let mut decor = v.decor().clone();
+            if let Some(next) = after.or(first) {
+                let Some(table) = self.table_mut(path) else {
+                    return true;
+                };
+                if let Some(mut k) = table.key_mut(&next) {
+                    let mut decor = k.leaf_decor().clone();
                     let existing = decor.prefix().and_then(|p| p.as_str()).unwrap_or("");
                     // `orphan` already carries its own trailing newline, so it
                     // stacks directly above whatever introduced `next`.
                     decor.set_prefix(format!("{orphan}{existing}"));
-                    *v.decor_mut() = decor;
+                    *k.leaf_decor_mut() = decor;
                 }
             }
         }
@@ -1789,6 +1836,81 @@ base_url = "http://localhost:8888"
         // there is no `[search]` block, so the answer is the same refusal.
         let mut scalar = Doc::parse("search = 1\n").unwrap();
         assert!(scalar.remove_search().is_err());
+    }
+
+    #[test]
+    fn set_safeguards_scalar_creates_the_table_and_preserves_decor() {
+        let mut doc = Doc::fixture().unwrap();
+        assert!(!doc.as_str().contains("[safeguards]"));
+        doc.set_safeguards_scalar("review_route", "claude-sonnet-5")
+            .unwrap();
+        assert!(doc.as_str().contains("[safeguards]"), "{}", doc.as_str());
+        assert!(
+            doc.as_str().contains("review_route = \"claude-sonnet-5\""),
+            "{}",
+            doc.as_str()
+        );
+
+        let mut doc = Doc::parse(
+            "[safeguards]\nreview_route = \"old\" # inline\n# keep me\ntimeout_secs = 30\n",
+        )
+        .unwrap();
+        doc.set_safeguards_scalar("review_route", "new").unwrap();
+        let out = doc.as_str();
+        assert!(
+            out.contains("review_route = \"new\" # inline"),
+            "got:\n{out}"
+        );
+        assert!(out.contains("# keep me"), "got:\n{out}");
+        assert!(out.contains("timeout_secs = 30"), "got:\n{out}");
+    }
+
+    #[test]
+    fn remove_safeguards_scalar_keeps_the_introducing_comment() {
+        let mut doc = Doc::parse(
+            "[safeguards]\n# which route\nreview_route = \"claude-sonnet-5\"\ntimeout_secs = 12\n",
+        )
+        .unwrap();
+        assert!(doc.remove_safeguards_scalar_keeping_comment("review_route"));
+        let out = doc.as_str();
+        assert!(!out.contains("review_route"), "got:\n{out}");
+        assert!(out.contains("# which route"), "got:\n{out}");
+        // The comment now sits above the neighbour's key line, so the document
+        // stays valid and the value survives.
+        assert!(out.contains("timeout_secs = 12"), "got:\n{out}");
+        let cfg: crate::config::Config = toml::from_str(&out).unwrap();
+        assert_eq!(cfg.safeguards.timeout_secs, 12);
+    }
+
+    #[test]
+    fn remove_safeguards_drops_only_that_table() {
+        let mut doc = Doc::parse(
+            "# top\n[server]\nlisten = \"127.0.0.1:8710\"\n\n\
+             [safeguards]\nreview_route = \"claude-sonnet-5\"\ntimeout_secs = 12\n\n\
+             [routes.\"claude-sonnet-5\"]\nprovider = \"zen\"\nmodel = \"m\"\n",
+        )
+        .unwrap();
+
+        doc.remove_safeguards().unwrap();
+
+        let out = doc.as_str();
+        assert!(!out.contains("[safeguards]"), "got:\n{out}");
+        assert!(!out.contains("review_route"), "got:\n{out}");
+        assert!(out.contains("# top"), "got:\n{out}");
+        assert!(out.contains("[server]"), "got:\n{out}");
+        assert!(out.contains("[routes.\"claude-sonnet-5\"]"), "got:\n{out}");
+    }
+
+    #[test]
+    fn remove_safeguards_refuses_when_absent() {
+        let mut doc = Doc::starter().unwrap();
+        assert!(!doc.as_str().contains("[safeguards]"));
+
+        let err = doc.remove_safeguards().unwrap_err().to_string();
+        assert!(err.contains("[safeguards]"), "got: {err}");
+
+        let mut scalar = Doc::parse("safeguards = 1\n").unwrap();
+        assert!(scalar.remove_safeguards().is_err());
     }
 
     #[test]

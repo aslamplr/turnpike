@@ -467,6 +467,7 @@ fn show_config(args: ConfigArgs) -> Result<()> {
         &loaded.path,
         &loaded.cfg,
         view::document_declares_search(&raw),
+        view::document_declares_safeguards(&raw),
     );
     if args.json {
         println!("{}", view::to_json(&view)?);

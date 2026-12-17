@@ -16,6 +16,7 @@
   import Doctor from "./config/Doctor.svelte";
   import Providers from "./config/Providers.svelte";
   import Routes from "./config/Routes.svelte";
+  import Safeguards from "./config/Safeguards.svelte";
   import Search from "./config/Search.svelte";
 
   /// The five sections, in the order they render.
@@ -570,6 +571,17 @@
   /// provider off the document to stage `search.<provider>` for deletion, which
   /// is why it needs nothing from here.
   const removeSearch = () => apply("remove-search", {}, "Search");
+
+  /// `[safeguards]` — Auto mode checks. The block is top-level in the document
+  /// but lives on the Routes panel: it names a route and only matters for
+  /// routes (a bridged route's provider cannot carry the Auto mode protocol).
+  const setSafeguards = (args: Record<string, unknown>) =>
+    apply("set-safeguards", args, "Routes");
+
+  /// Removing `[safeguards]` takes no args — `{}` not `""`, like `remove-search`.
+  /// Unlike `remove-search` there is no key slot to stage: the block owns no
+  /// secret, so only the document changes.
+  const removeSafeguards = () => apply("remove-safeguards", {}, "Routes");
 </script>
 
 {#if payload === null}
@@ -738,6 +750,13 @@
               onSetAffinity={setAffinity}
               onSetPeakAware={setPeakAware}
               error={null}
+            />
+            <Safeguards
+              safeguards={v.safeguards ?? null}
+              routes={v.routes}
+              {busy}
+              onSet={setSafeguards}
+              onRemove={removeSafeguards}
             />
           {:else if tab === "Doctor"}
             <Doctor {checks} path={configPath} {dirty} />

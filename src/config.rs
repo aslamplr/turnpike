@@ -682,8 +682,9 @@ fn default_search_loops() -> usize {
 pub struct SafeguardsCfg {
     /// The route the classifier call goes through. Absent = feature off, and
     /// a review ask on a bridged request behaves exactly as before this
-    /// block existed.
-    #[serde(default)]
+    /// block existed. A blank string reads as absent, so the gateway, the view
+    /// and the window all agree the review is off.
+    #[serde(default, deserialize_with = "empty_as_none")]
     pub review_route: Option<String>,
     /// Wall-clock cap on one classifier call, in seconds. Blocks stream
     /// immediately; only the turn-ending `message_delta` waits.
@@ -702,6 +703,14 @@ impl Default for SafeguardsCfg {
 
 fn default_review_timeout() -> u64 {
     30
+}
+
+fn empty_as_none<'de, D>(deserializer: D) -> std::result::Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = Option::<String>::deserialize(deserializer)?;
+    Ok(raw.filter(|s| !s.trim().is_empty()))
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1177,6 +1186,28 @@ timeout_secs = 12
             cfg.safeguards.review_route.as_deref(),
             Some("claude-sonnet-5")
         );
+        assert_eq!(cfg.safeguards.timeout_secs, 12);
+        validate(&cfg).unwrap();
+    }
+
+    #[test]
+    fn a_blank_safeguards_review_route_reads_as_off() {
+        let raw = r#"
+[providers.zen]
+spec = "anthropic"
+base_url = "https://opencode.ai/zen"
+api_key = "test-key"
+
+[routes."claude-sonnet-5"]
+provider = "zen"
+model = "claude-sonnet-4-5"
+
+[safeguards]
+review_route = "  "
+timeout_secs = 12
+"#;
+        let cfg: Config = toml::from_str(raw).unwrap();
+        assert_eq!(cfg.safeguards.review_route, None);
         assert_eq!(cfg.safeguards.timeout_secs, 12);
         validate(&cfg).unwrap();
     }

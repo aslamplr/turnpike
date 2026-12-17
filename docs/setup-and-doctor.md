@@ -285,6 +285,8 @@ input and testable without a tty.
 | `set-peak-hours` | `id`, `index`, `windows`, `days`? | `set_route_target_peak_hours` |
 | `set-search` | `provider`, `base_url`, `max_loops`, `api_key_env`, `clear_inline_key` | `set_search` |
 | `remove-search` | — | `remove_search` |
+| `set-safeguards` | `review_route`, `timeout_secs`, `clear_review_route` | `set_safeguards` |
+| `remove-safeguards` | — | `remove_safeguards` |
 | `stage-key` | `slot`, `value` | `Plan::secret_writes` |
 | `stage-delete` | `slot` | `Plan::secret_deletes` |
 | `unstage-key` | `slot` | `Plan::secret_deletes` |
@@ -317,6 +319,19 @@ to stage `search.<provider>` for deletion — the key has no home without the bl
 so it needs nothing from the caller. It must be sent `{}` and never `""`:
 `parse_args` strips whitespace and refuses an empty string with "this op needs
 arguments".
+
+**`set-safeguards` edits the `[safeguards]` review block.** `review_route` and
+`timeout_secs` write the scalar, creating the table on first use; `clear_review_route`
+removes the `review_route` key (keeping the comment that introduced it) — a flag
+rather than a `null` value because `Option<String>` conflates an omitted field with
+JSON `null`, so there would be no way to say "remove this key" (the same role
+`clear_inline_key` plays on `set-search`). Like `set-search`, an empty object is refused
+rather than treated as a silent no-op. `review_route` is **not** validated against the
+route table: `config::validate` stays its two rules, and a stale or typo'd id is
+writer-legal — `doctor`'s `safeguards-review` reports it. A blank `review_route` is
+refused, and a hand-written blank reads as absent so the gateway and the window both
+treat it as off. `remove-safeguards` takes no arguments and drops the whole table; a
+document with no `[safeguards]` refuses it.
 
 Every op that changes anything returns the **whole new session**, so a caller never
 reconstructs state and the two sides cannot drift.
@@ -365,7 +380,7 @@ frontend that renders it. What crosses to the desktop's webview is the *slot lis
 
 The config, read back as a *view*: what is configured, without the credentials.
 It exists for the desktop shell ([desktop.md](desktop.md)), which needs to show
-providers, routes, targets, search and key **tiers** and has no way to call
+providers, routes, targets, search, safeguards and key **tiers** and has no way to call
 turnpike's config loader in-process — turnpike has no `[lib]` target. A
 subcommand that prints JSON is also the only way to get that data out of a
 gateway whose HTTP API is loopback-guarded and holds no config surface at all.
@@ -377,6 +392,7 @@ listen:    127.0.0.1:8710
 providers: 2
 routes:    5
 search:    exa (max 10 loops)
+safeguards: claude-sonnet-5 (timeout 30s)
 ```
 
 A block that is present but cannot run — an `exa` engine with no resolvable key —
@@ -421,6 +437,10 @@ chance to disagree. `--json` is the real interface:
     "base_url": null,
     "running": true,
     "key": { "tier": "env EXA_API_KEY", "missing": false }
+  },
+  "safeguards": {
+    "review_route": "claude-sonnet-5",
+    "timeout_secs": 30
   }
 }
 ```

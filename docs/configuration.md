@@ -148,7 +148,8 @@ classifier call through `review_route` — and returns the verdicts as
 protocol) and on passthrough turns whose provider returned none. Opt-in: with no
 `review_route`, behavior is unchanged and the client falls back to Claude Code's
 built-in check (which ends on 2027-02-16). Settled behavior in
-[anthropic-compat.md](anthropic-compat.md) and [bridge.md](bridge.md).
+[anthropic-compat.md](anthropic-compat.md) and [bridge.md](bridge.md). The desktop
+Settings window edits this block from the Routes section's **Auto mode checks** card.
 
 | Key | Default | Meaning |
 | --- | --- | --- |

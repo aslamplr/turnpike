@@ -24,7 +24,7 @@ use std::path::Path;
 
 use serde::Serialize;
 
-use crate::config::{self, Config, ProviderCfg, RouteCfg, SearchCfg};
+use crate::config::{self, Config, ProviderCfg, RouteCfg, SafeguardsCfg, SearchCfg};
 use crate::search::SearchManager;
 use crate::secrets::{KeyError, KeyOutcome};
 
@@ -39,6 +39,11 @@ pub struct ConfigView {
     /// `None` when there is no `[search]` block the panel can render — see
     /// [`search_view`].
     pub search: Option<SearchView>,
+    /// `None` when the document has no `[safeguards]` table. A present block
+    /// always renders, even when `review_route` names no configured route —
+    /// the window has to be able to fix a stale value rather than see it as
+    /// absent, and `doctor`'s `safeguards-review` names the state.
+    pub safeguards: Option<SafeguardsView>,
 }
 
 #[derive(Debug, Serialize)]
@@ -105,6 +110,15 @@ pub struct SearchView {
     pub key: KeyView,
 }
 
+#[derive(Debug, Serialize)]
+pub struct SafeguardsView {
+    /// The stored route id verbatim — not filtered to configured routes. A
+    /// stale id is exactly the state the window must show and let the user
+    /// fix; the parsed config cannot tell "set" from "resolves".
+    pub review_route: Option<String>,
+    pub timeout_secs: u64,
+}
+
 /// Which tier answered — and nothing else. There is no `value` field, by
 /// construction; see the module docs.
 #[derive(Debug, Serialize)]
@@ -137,14 +151,21 @@ impl KeyView {
 
 /// Build the view. Pure: no I/O, no environment writes.
 ///
-/// `search_present` is whether the *document* carries a `[search]` table. The
-/// parsed config cannot answer that: [`crate::config::Config::search`] is a
-/// non-optional `SearchCfg` with `#[serde(default)]`, so "no `[search]` table"
-/// and "a `[search]` table naming a provider that will not run" parse to the
-/// same value. The caller has the raw document ([`crate::setup::cli::view`]
-/// holds the session text; `main`'s `show_config` re-reads the file), so it
-/// answers the question here rather than this module guessing.
-pub fn build(config_path: &Path, cfg: &Config, search_present: bool) -> ConfigView {
+/// `search_present` and `safeguards_present` are whether the *document* carries
+/// the `[search]` / `[safeguards]` table. The parsed config cannot answer that:
+/// [`crate::config::Config::search`] and
+/// [`crate::config::Config::safeguards`] are non-optional structs with
+/// `#[serde(default)]`, so "no table" and "a table with only defaults" parse to
+/// the same value. The caller has the raw document
+/// ([`crate::setup::cli::view`] holds the session text; `main`'s `show_config`
+/// re-reads the file), so it answers the question here rather than this module
+/// guessing.
+pub fn build(
+    config_path: &Path,
+    cfg: &Config,
+    search_present: bool,
+    safeguards_present: bool,
+) -> ConfigView {
     ConfigView {
         config_path: config_path.display().to_string(),
         listen: cfg.server.listen.clone(),
@@ -155,6 +176,7 @@ pub fn build(config_path: &Path, cfg: &Config, search_present: bool) -> ConfigVi
             .map(|(id, r)| route_view(id, r, &cfg.providers))
             .collect(),
         search: search_view(&cfg.search, search_present),
+        safeguards: safeguards_view(&cfg.safeguards, safeguards_present),
     }
 }
 
@@ -221,9 +243,22 @@ fn route_view(id: &str, r: &RouteCfg, providers: &BTreeMap<String, ProviderCfg>)
 /// loudly on its own (the `--view` path errors on the parse, never reaching
 /// this).
 pub fn document_declares_search(raw: &str) -> bool {
+    document_declares_table(raw, "search")
+}
+
+/// Whether a config *document* declares a `[safeguards]` table.
+///
+/// The same presence rule as [`document_declares_search`]: `Config::safeguards`
+/// is a non-optional `SafeguardsCfg` with defaults, so only the raw text can
+/// say whether the table is there at all.
+pub fn document_declares_safeguards(raw: &str) -> bool {
+    document_declares_table(raw, "safeguards")
+}
+
+fn document_declares_table(raw: &str, name: &str) -> bool {
     match toml::from_str::<toml::Value>(raw) {
         Ok(toml::Value::Table(t)) => t
-            .get("search")
+            .get(name)
             .is_some_and(|s| matches!(s, toml::Value::Table(_))),
         _ => false,
     }
@@ -269,6 +304,16 @@ fn search_view(cfg: &SearchCfg, present: bool) -> Option<SearchView> {
     })
 }
 
+fn safeguards_view(cfg: &SafeguardsCfg, present: bool) -> Option<SafeguardsView> {
+    if !present {
+        return None;
+    }
+    Some(SafeguardsView {
+        review_route: cfg.review_route.clone(),
+        timeout_secs: cfg.timeout_secs,
+    })
+}
+
 /// searxng/searx are keyless (localhost-only), so reporting "missing" for them
 /// would be noise. Mirrors the same match in `SearchManager::from_config`.
 fn search_key_view(cfg: &SearchCfg) -> KeyView {
@@ -308,6 +353,16 @@ pub fn to_human(view: &ConfigView) -> String {
         )),
         None => out.push_str("search:    off\n"),
     }
+    match &view.safeguards {
+        Some(s) => match &s.review_route {
+            Some(route) => out.push_str(&format!(
+                "safeguards: {route} (timeout {}s)\n",
+                s.timeout_secs
+            )),
+            None => out.push_str("safeguards: off\n"),
+        },
+        None => out.push_str("safeguards: off\n"),
+    }
     out
 }
 
@@ -326,7 +381,12 @@ mod tests {
     /// caller does — `main` re-reads the file, `cli::view` holds the session text.
     fn build_from(doc: &str) -> ConfigView {
         let cfg = parse(doc);
-        build(&path(), &cfg, document_declares_search(doc))
+        build(
+            &path(),
+            &cfg,
+            document_declares_search(doc),
+            document_declares_safeguards(doc),
+        )
     }
 
     fn path() -> std::path::PathBuf {
@@ -749,5 +809,50 @@ model = "claude-sonnet-4-5"
         assert!(human.contains("providers: 1"), "{human}");
         assert!(human.contains("routes:    1"), "{human}");
         assert!(human.contains("search:    off"), "{human}");
+        assert!(human.contains("safeguards: off"), "{human}");
+    }
+
+    #[test]
+    fn safeguards_absent_is_none_and_present_is_reported() {
+        let absent = build_from(&inline_key_doc());
+        assert!(absent.safeguards.is_none());
+
+        let present = build_from(
+            r#"
+[providers.zen]
+spec = "anthropic"
+base_url = "https://opencode.ai/zen"
+
+[safeguards]
+review_route = "claude-sonnet-5"
+timeout_secs = 12
+"#,
+        );
+        let s = present.safeguards.as_ref().expect("present table renders");
+        assert_eq!(s.review_route.as_deref(), Some("claude-sonnet-5"));
+        assert_eq!(s.timeout_secs, 12);
+        let human = to_human(&present);
+        assert!(
+            human.contains("safeguards: claude-sonnet-5 (timeout 12s)"),
+            "{human}"
+        );
+
+        // An empty table is still present: it reports the defaults and renders
+        // as off, since review_route is what turns the feature on.
+        let empty = build_from("[safeguards]\n");
+        let s = empty.safeguards.as_ref().expect("empty table is present");
+        assert_eq!(s.review_route, None);
+        assert_eq!(s.timeout_secs, 30);
+        assert!(to_human(&empty).contains("safeguards: off"));
+    }
+
+    #[test]
+    fn safeguards_presence_is_read_off_the_document() {
+        assert!(document_declares_safeguards(
+            "[safeguards]\nreview_route = \"r\"\n"
+        ));
+        assert!(!document_declares_safeguards("[server]\nlisten = \"x\"\n"));
+        assert!(!document_declares_safeguards("safeguards = \"r\"\n"));
+        assert!(!document_declares_safeguards("[safeguards\n"));
     }
 }

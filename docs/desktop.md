@@ -57,7 +57,7 @@ desktop/
     main.ts  App.svelte  app.css
     lib/{Icon.svelte,Nav.svelte,api.ts,types.ts,stores.ts}
     routes/{Settings.svelte,Logs.svelte}
-    routes/config/{Providers.svelte,Search.svelte,Routes.svelte,Doctor.svelte,kit.svelte}
+    routes/config/{Providers.svelte,Search.svelte,Routes.svelte,Safeguards.svelte,Doctor.svelte,kit.svelte}
   src-tauri/
     Cargo.toml  build.rs  tauri.conf.json  capabilities/default.json  icons/
     tauri.macos.conf.json       # the CLI payload's name, per platform
@@ -553,6 +553,16 @@ rules of equal specificity over one class is a coin toss on which stylesheet lan
   already implies it). Both write through `set-route` — `"true"` to set, `null`
   to remove, since `false` is the schema default — and `doctor`'s
   `routes-affinity-shape` and `routes-peak-hours` name a set-but-unengaging one.
+  Under the routes sits the **Auto mode checks** card (`config/Safeguards.svelte`),
+  editing the top-level `[safeguards]` block through `set-safeguards` /
+  `remove-safeguards` and attributed to the Routes panel (both cards share the
+  panel's `unsaved` marker). The review-route select offers Off plus every
+  configured route id and a timeout input (default 30 s); `Remove [safeguards]`
+  appears only when the table exists. A stored `review_route` that does not
+  resolve — an unknown id, or a route with no enabled target — stays visible and
+  selected with a warning badge rather than collapsing to Off, since those are the
+  states doctor's `safeguards-review` warns on; a refused select or timeout edit
+  re-asserts the control from the CLI's answer.
 - **Doctor** — `turnpike doctor --json`, read-only, `Fail` toned `bad` and `Warn`
   toned `warn`. Advisory: a failure here is an empty list, never a broken window.
 
@@ -894,11 +904,14 @@ registered **rejects loudly** rather than returning undefined. `setup.ts` resets
 the fakes before and after each test, because a fake leaking between tests is how
 a suite starts passing for the wrong reason.
 
-Covered today, seven suites: `kit.svelte`'s `keyTone`/`windows` and the shape of the
+Covered today, eight suites: `kit.svelte`'s `keyTone`/`windows` and the shape of the
 `noAutofill` opt-out every editor field spreads; `Doctor.svelte`'s `notable` filter
 and its fail/warn tallies; `Routes.svelte`'s strategy gate, the chain-index
 remove/move buttons and the peak-hours editor
-its remove buttons send, and a `noAutofill` assertion per text field; each panel's
+its remove buttons send, and a `noAutofill` assertion per text field; `Safeguards.svelte`'s
+Auto mode checks card — the route select including the stale and no-enabled-target
+warning states, the timeout guard, the re-assert on refusal, and `clear_review_route`
+/ `remove-safeguards`; each panel's
 `unsaved` marker rendering from its own flag and not its sibling's; `Settings.svelte`'s
 session lifecycle — the `dirty`-and-`touched`-only-on-success rule (a refusal comes
 back as a **resolved** payload with `error` set, not a thrown string, and must not

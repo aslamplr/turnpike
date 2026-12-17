@@ -21,6 +21,11 @@ pub struct ConfigView {
     pub providers: Vec<ProviderView>,
     pub routes: Vec<RouteView>,
     pub search: Option<SearchView>,
+    /// `None` when the document has no `[safeguards]` table. Defaulted so a
+    /// view from an older supervised CLI (whose view predates the block) still
+    /// deserializes; absent and `null` both mean the off state.
+    #[serde(default)]
+    pub safeguards: Option<SafeguardsView>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -97,6 +102,15 @@ pub struct SearchView {
     /// showing as absent: the key editor is the only way out of that state.
     pub running: bool,
     pub key: KeyView,
+}
+
+/// Mirrors `view.rs::SafeguardsView` — the `[safeguards]` block, edited by the
+/// Routes panel's Auto mode checks card. `review_route` is the stored route id
+/// verbatim, so a stale one stays visible and fixable; `None` means off.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SafeguardsView {
+    pub review_route: Option<String>,
+    pub timeout_secs: u64,
 }
 
 /// One model id a provider advertises, as `turnpike models --json` prints it.
@@ -269,7 +283,8 @@ mod tests {
       ]
     }
   ],
-  "search": { "provider": "searxng", "max_loops": 5, "base_url": "http://127.0.0.1:8080", "running": true, "key": { "tier": "not required", "missing": false } }
+  "search": { "provider": "searxng", "max_loops": 5, "base_url": "http://127.0.0.1:8080", "running": true, "key": { "tier": "not required", "missing": false } },
+  "safeguards": { "review_route": "claude-sonnet-5", "timeout_secs": 30 }
 }
 "#;
 
@@ -284,6 +299,23 @@ mod tests {
         assert_eq!(view.routes[0].context_tokens, Some(200_000));
         assert_eq!(view.search.as_ref().unwrap().max_loops, 5);
         assert!(view.search.as_ref().unwrap().running);
+        let safeguards = view.safeguards.as_ref().unwrap();
+        assert_eq!(safeguards.review_route.as_deref(), Some("claude-sonnet-5"));
+        assert_eq!(safeguards.timeout_secs, 30);
+    }
+
+    #[test]
+    fn a_missing_or_null_safeguards_block_is_none() {
+        // Both shapes the off state arrives in: `null` from a current CLI on a
+        // document with no `[safeguards]` table, and the field entirely absent
+        // from an older supervised CLI whose view predates the block.
+        let null = r#"{"config_path":"/c","listen":"l","providers":[],"routes":[],"search":null,"safeguards":null}"#;
+        let view: ConfigView = serde_json::from_str(null).unwrap();
+        assert!(view.safeguards.is_none());
+
+        let older = r#"{"config_path":"/c","listen":"l","providers":[],"routes":[],"search":null}"#;
+        let view: ConfigView = serde_json::from_str(older).unwrap();
+        assert!(view.safeguards.is_none());
     }
 
     #[test]

@@ -73,12 +73,27 @@ export interface SearchView {
   key: KeyView;
 }
 
+/**
+ * Mirrors `view.rs::SafeguardsView` — the `[safeguards]` block the Routes panel's
+ * Auto mode checks card edits. `review_route` is the stored route id verbatim,
+ * so a stale one stays visible and fixable. `null` means the key is absent (off).
+ */
+export interface SafeguardsView {
+  review_route: string | null;
+  timeout_secs: number;
+}
+
 export interface ConfigView {
   config_path: string;
   listen: string;
   providers: ProviderView[];
   routes: RouteView[];
   search: SearchView | null;
+  /**
+   * `null` (or absent on a view from an older supervised CLI) means the document
+   * has no `[safeguards]` table. Optional for that older-CLI reason.
+   */
+  safeguards?: SafeguardsView | null;
 }
 
 export type SettingsPayload =

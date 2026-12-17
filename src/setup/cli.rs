@@ -141,7 +141,7 @@ impl Reply {
 /// One flat enum of *every* operation rather than a nested subcommand tree: the
 /// caller sends a JSON object either way, and a flat list keeps the desktop
 /// side's dispatch table and this one lined up one-to-one.
-pub const OPS: [&str; 21] = [
+pub const OPS: [&str; 23] = [
     "add-provider",
     "remove-provider",
     "set-provider",
@@ -159,6 +159,8 @@ pub const OPS: [&str; 21] = [
     "set-peak-hours",
     "set-search",
     "remove-search",
+    "set-safeguards",
+    "remove-safeguards",
     "stage-key",
     "stage-delete",
     "unstage-key",
@@ -342,6 +344,30 @@ struct SetSearch {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RemoveSearch {}
+
+/// `set-safeguards`'s arguments: the `[safeguards]` review block.
+///
+/// `clear_review_route` is a flag rather than a `null` value because
+/// `Option<String>` conflates an omitted field with JSON `null` — both parse to
+/// `None` — so without it there is no way to say "remove this key" (the same
+/// role `SetSearch.clear_inline_key` plays). `deny_unknown_fields`: a field this
+/// struct lacks must refuse, not vanish, per the `SetSearch` note above.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SetSafeguards {
+    #[serde(default)]
+    review_route: Option<String>,
+    #[serde(default)]
+    timeout_secs: Option<u64>,
+    #[serde(default)]
+    clear_review_route: bool,
+}
+
+/// `remove-safeguards`'s arguments: there are none. Same shape as
+/// `RemoveSearch`, so any field at all is refused rather than dropped.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RemoveSafeguards {}
 
 #[derive(Debug, Deserialize)]
 struct StageKey {
@@ -623,6 +649,17 @@ pub fn apply(op: &str, session: &Session, args: &str) -> Result<Reply> {
             let a: SetSearch = parse_args(args)?;
             set_search(&mut doc, &a)
         }
+        "remove-safeguards" => {
+            let _: RemoveSafeguards = parse_args(args)?;
+            match doc.remove_safeguards() {
+                Ok(()) => None,
+                Err(e) => Some(e.to_string()),
+            }
+        }
+        "set-safeguards" => {
+            let a: SetSafeguards = parse_args(args)?;
+            set_safeguards(&mut doc, &a)
+        }
         "stage-key" => {
             let a: StageKey = parse_args(args)?;
             // Stage only. Stripping the inline key is the *commit's* job, after
@@ -799,6 +836,46 @@ fn set_search(doc: &mut Doc, a: &SetSearch) -> Option<String> {
     None
 }
 
+/// Set the `[safeguards]` scalars, creating the table if absent.
+///
+/// Refuses an empty object for the same reason `set_search` does: every arm is
+/// `if let`, so an argument object with nothing in it would change nothing and
+/// report success. No route-id validation here — `config::validate` stays its
+/// two rules and a stale/typo'd `review_route` is writer-legal; `doctor`'s
+/// `safeguards-review` is what reports it (and the window must be able to read
+/// back and fix one).
+fn set_safeguards(doc: &mut Doc, a: &SetSafeguards) -> Option<String> {
+    if a.review_route.is_none() && a.timeout_secs.is_none() && !a.clear_review_route {
+        return Some(
+            "set-safeguards needs at least one of review_route, timeout_secs or \
+             clear_review_route"
+                .to_string(),
+        );
+    }
+    if let Some(route) = &a.review_route {
+        if route.trim().is_empty() {
+            return Some(
+                "review_route must not be empty — send clear_review_route to turn the review off"
+                    .to_string(),
+            );
+        }
+    }
+    if a.clear_review_route {
+        doc.remove_safeguards_scalar_keeping_comment("review_route");
+    }
+    if let Some(route) = &a.review_route {
+        if let Err(e) = doc.set_safeguards_scalar("review_route", route.as_str()) {
+            return Some(e.to_string());
+        }
+    }
+    if let Some(secs) = a.timeout_secs {
+        if let Err(e) = doc.set_safeguards_scalar("timeout_secs", secs as i64) {
+            return Some(e.to_string());
+        }
+    }
+    None
+}
+
 /// Drop a slot from the plan entirely — both halves of it.
 fn without_slot(mut plan: Plan, slot: &str) -> Plan {
     plan.secret_writes.remove(slot);
@@ -893,11 +970,13 @@ pub fn view(session: &Session) -> Result<crate::view::ConfigView> {
     let store = secrets::open(path);
     secrets::hydrate(&mut cfg, &store);
     // Presence is read off the *document*, which the session holds verbatim: the
-    // parsed config cannot say whether a `[search]` table was there at all.
+    // parsed config cannot say whether a `[search]` or `[safeguards]` table was
+    // there at all.
     Ok(crate::view::build(
         path,
         &cfg,
         crate::view::document_declares_search(&session.doc),
+        crate::view::document_declares_safeguards(&session.doc),
     ))
 }
 
@@ -1744,6 +1823,149 @@ model = "claude-sonnet-4-5"
             reply.error
         );
         assert_eq!(reply.session.unwrap().doc, session.doc);
+    }
+
+    #[test]
+    fn set_safeguards_review_route_lands_in_the_document() {
+        let session = chain(
+            &starter_session("safeguards-route"),
+            &[("set-safeguards", r#"{"review_route":"claude-sonnet-5"}"#)],
+        );
+        assert!(session.doc.contains("[safeguards]"), "{}", session.doc);
+        let cfg = crate::config::load_from_str(&session.doc).unwrap();
+        assert_eq!(
+            cfg.safeguards.review_route.as_deref(),
+            Some("claude-sonnet-5")
+        );
+        assert_eq!(cfg.safeguards.timeout_secs, 30);
+    }
+
+    #[test]
+    fn set_safeguards_timeout_lands_as_a_number() {
+        let session = chain(
+            &starter_session("safeguards-timeout"),
+            &[("set-safeguards", r#"{"timeout_secs":12}"#)],
+        );
+        assert!(session.doc.contains("timeout_secs = 12"), "{}", session.doc);
+        let cfg = crate::config::load_from_str(&session.doc).unwrap();
+        assert_eq!(cfg.safeguards.timeout_secs, 12);
+    }
+
+    #[test]
+    fn set_safeguards_clear_removes_the_key_and_keeps_the_comment() {
+        let mut session = starter_session("safeguards-clear");
+        session.doc = "[server]\nlisten = \"127.0.0.1:8710\"\n\n\
+                       [providers.zen]\nspec = \"anthropic\"\nbase_url = \"https://x\"\n\n\
+                       [safeguards]\n# which route\nreview_route = \"claude-sonnet-5\"\n\
+                       timeout_secs = 12\n"
+            .to_string();
+
+        let session = chain(
+            &session,
+            &[("set-safeguards", r#"{"clear_review_route":true}"#)],
+        );
+        assert!(!session.doc.contains("review_route"), "{}", session.doc);
+        assert!(session.doc.contains("# which route"), "{}", session.doc);
+        let cfg = crate::config::load_from_str(&session.doc).unwrap();
+        assert_eq!(cfg.safeguards.review_route, None);
+        assert_eq!(cfg.safeguards.timeout_secs, 12);
+    }
+
+    #[test]
+    fn set_safeguards_refuses_an_unknown_field() {
+        let err = format!(
+            "{:#}",
+            apply(
+                "set-safeguards",
+                &starter_session("safeguards-unknown"),
+                r#"{"review_route":"claude-sonnet-5","bogus":1}"#,
+            )
+            .unwrap_err()
+        );
+        assert!(err.contains("bogus"), "unexpected: {err}");
+    }
+
+    #[test]
+    fn set_safeguards_refuses_a_blank_review_route() {
+        let session = starter_session("safeguards-blank");
+        let reply = apply("set-safeguards", &session, r#"{"review_route":"  "}"#).unwrap();
+        assert!(
+            reply
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("review_route must not be empty"),
+            "expected the blank-route refusal, got {:?}",
+            reply.error
+        );
+        assert_eq!(reply.session.unwrap().doc, session.doc);
+    }
+
+    #[test]
+    fn set_safeguards_with_no_fields_is_refused_not_a_silent_no_op() {
+        let session = starter_session("safeguards-empty");
+        let reply = apply("set-safeguards", &session, "{}").unwrap();
+        assert!(
+            reply
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("at least one"),
+            "expected the empty-argument refusal, got {:?}",
+            reply.error
+        );
+        assert_eq!(reply.session.unwrap().doc, session.doc);
+    }
+
+    #[test]
+    fn remove_safeguards_drops_the_table_and_leaves_a_valid_config() {
+        let session = chain(
+            &starter_session("remove-safeguards"),
+            &[("set-safeguards", r#"{"review_route":"claude-sonnet-5"}"#)],
+        );
+        assert!(session.doc.contains("[safeguards]"));
+
+        let session = chain(&session, &[("remove-safeguards", "{}")]);
+        assert!(!session.doc.contains("[safeguards]"), "{}", session.doc);
+        crate::config::load_from_str(&session.doc).expect("the result should still validate");
+    }
+
+    #[test]
+    fn remove_safeguards_is_refused_when_there_is_no_table() {
+        let session = skeleton_session("remove-safeguards-absent");
+        assert!(!session.doc.contains("[safeguards]"));
+
+        let reply = apply("remove-safeguards", &session, "{}").unwrap();
+        assert!(
+            reply
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("[safeguards]"),
+            "expected the absent-table refusal, got {:?}",
+            reply.error
+        );
+        assert_eq!(reply.session.unwrap().doc, session.doc);
+    }
+
+    #[test]
+    fn view_reports_safeguards_from_the_session_document() {
+        let session = starter_session("view-safeguards");
+        assert!(view(&session).unwrap().safeguards.is_none());
+
+        let session = chain(
+            &session,
+            &[(
+                "set-safeguards",
+                r#"{"review_route":"claude-sonnet-5","timeout_secs":12}"#,
+            )],
+        );
+        let s = view(&session)
+            .unwrap()
+            .safeguards
+            .expect("a present table is reported");
+        assert_eq!(s.review_route.as_deref(), Some("claude-sonnet-5"));
+        assert_eq!(s.timeout_secs, 12);
     }
 
     /// The chain the plan promised: `set-search {api_key_env}` followed by

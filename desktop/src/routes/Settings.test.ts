@@ -9,6 +9,7 @@ import type {
   ConfigView,
   ProviderView,
   RouteView,
+  SafeguardsView,
   SearchView,
   SessionPayload,
 } from "../lib/types";
@@ -41,6 +42,7 @@ const configView = (over: Partial<ConfigView> = {}): ConfigView => ({
   providers: [],
   routes: [],
   search: null,
+  safeguards: null,
   ...over,
 });
 
@@ -73,6 +75,12 @@ const searchView = (over: Partial<SearchView> = {}): SearchView => ({
   max_loops: 5,
   running: true,
   key: { tier: "env EXA_API_KEY", missing: false },
+  ...over,
+});
+
+const safeguardsView = (over: Partial<SafeguardsView> = {}): SafeguardsView => ({
+  review_route: "claude-sonnet-5",
+  timeout_secs: 30,
   ...over,
 });
 
@@ -165,7 +173,9 @@ describe("Settings — the sub-tab shell", () => {
     // The route id is a Routes-panel fact and must not be on Overview.
     expect(screen.queryByText("claude-sonnet-5")).not.toBeInTheDocument();
     await openTab("Routes");
-    expect(screen.getByText("claude-sonnet-5")).toBeInTheDocument();
+    // Scope to the route row's `<b>`: the Auto mode checks card on the same tab
+    // also offers every configured route id as a select option.
+    expect(screen.getByText("claude-sonnet-5", { selector: "b" })).toBeInTheDocument();
     await openTab("Providers");
     // A regex, not the bare string: `Providers.svelte` renders the whole base URL
     // in one `<span>`, and a string argument to `getByText` is an exact match on
@@ -798,5 +808,86 @@ describe("Settings — validate", () => {
     // question on a fresh session, and on a first run it is the only check with
     // an answer — Doctor is reading a file that does not exist yet.
     expect(validateButton()).toBeEnabled();
+  });
+});
+
+/// `[safeguards]` lives on the Routes section as its own card — top-level in the
+/// document but route-scoped in meaning — so its edits must reach the Routes
+/// panel's attribution (badge, bar sentence, rail dot), not a new one.
+describe("Settings — Auto mode checks ([safeguards])", () => {
+  it("sends set-safeguards and attributes it to the Routes panel", async () => {
+    await mount(
+      session({
+        view: {
+          kind: "view",
+          view: configView({ providers: [provider()], routes: [route()] }),
+        },
+      }),
+    );
+    fake("config_edit_apply", () =>
+      session({
+        view: {
+          kind: "view",
+          view: configView({
+            providers: [provider()],
+            routes: [route()],
+            safeguards: safeguardsView(),
+          }),
+        },
+      }),
+    );
+
+    await openTab("Routes");
+    await userEvent.selectOptions(
+      screen.getByLabelText("review route"),
+      "claude-sonnet-5",
+    );
+
+    expect(lastCall("config_edit_apply")).toMatchObject({
+      op: "set-safeguards",
+      args: { review_route: "claude-sonnet-5" },
+    });
+    await waitFor(() => expect(marked("Routes")).toBeInTheDocument());
+    expect(dirtyLine(" in Routes")).toBeInTheDocument();
+    expect(tabDot("Routes")).toBeInTheDocument();
+  });
+
+  it("sends remove-safeguards with an empty argument object", async () => {
+    await mount(
+      session({
+        view: {
+          kind: "view",
+          view: configView({ routes: [route()], safeguards: safeguardsView() }),
+        },
+      }),
+    );
+    fake("config_edit_apply", () =>
+      session({
+        view: {
+          kind: "view",
+          view: configView({ routes: [route()], safeguards: null }),
+        },
+      }),
+    );
+
+    await openTab("Routes");
+    await userEvent.click(screen.getByRole("button", { name: "Remove [safeguards]" }));
+
+    expect(lastCall("config_edit_apply")).toMatchObject({
+      op: "remove-safeguards",
+      args: {},
+    });
+    await waitFor(() => expect(marked("Routes")).toBeInTheDocument());
+  });
+
+  it("renders the off state from a view that predates the field", async () => {
+    // A supervised CLI from an older release sends no `safeguards` key at all;
+    // the card must still render, in its off state, rather than crash.
+    const legacy = configView({ routes: [route()] });
+    delete legacy.safeguards;
+    await mount(session({ view: { kind: "view", view: legacy } }));
+
+    await openTab("Routes");
+    expect((screen.getByLabelText("review route") as HTMLSelectElement).value).toBe("");
   });
 });
