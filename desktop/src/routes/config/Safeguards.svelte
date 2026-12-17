@@ -70,60 +70,62 @@
 
 <div class="panel">
   <h2>Auto mode checks</h2>
-  <div class="sub">
-    In Auto mode Claude asks the provider to review each tool call before it runs. A
-    bridged route's provider cannot receive that protocol, so turnpike runs the review
-    itself through the route picked here. Off falls back to Claude Code's built-in
-    check, which ends on 2027-02-16.
+  <div class="row">
+    <div class="sub">
+      In Auto mode Claude asks the provider to review each tool call before it runs.
+      A bridged route's provider cannot receive that protocol, so turnpike runs the
+      review itself through the route picked here. Off falls back to Claude Code's
+      built-in check, which ends on 2027-02-16.
+    </div>
+
+    <div class="edit-fields">
+      <label for="sg-route">review route</label>
+      <select id="sg-route" value={selected} disabled={busy} onchange={onRouteChange}>
+        <option value="">Off — no reviewer</option>
+        {#each routes as r (r.id)}
+          <option value={r.id}>{r.id}</option>
+        {/each}
+        {#if !configured}
+          <option value={selected}>{selected} (not configured)</option>
+        {/if}
+      </select>
+      <label for="sg-timeout">timeout (s)</label>
+      <input
+        id="sg-timeout"
+        class="num"
+        type="number"
+        min="1"
+        value={timeout}
+        disabled={busy}
+        onchange={onTimeoutChange}
+        {...noAutofill}
+      />
+    </div>
+
+    {#if !configured}
+      <div class="row-head">
+        <span class="badge warn">not configured</span>
+        <span class="sub grow">
+          This route is not in the config — doctor's safeguards-review warns until you
+          point at a configured route or turn this off.
+        </span>
+      </div>
+    {:else if noEnabledTarget}
+      <div class="row-head">
+        <span class="badge warn">no enabled target</span>
+        <span class="sub grow">
+          This route has no enabled target, so every review with pending tool calls comes
+          back unsupported. Enable a target or pick another route.
+        </span>
+      </div>
+    {/if}
+
+    {#if safeguards !== null}
+      <div class="actions">
+        <button class="ghost bad" onclick={() => onRemove()} disabled={busy}>
+          Remove [safeguards]
+        </button>
+      </div>
+    {/if}
   </div>
-
-  <div class="pad edit-fields">
-    <label for="sg-route">review route</label>
-    <select id="sg-route" value={selected} disabled={busy} onchange={onRouteChange}>
-      <option value="">Off — no reviewer</option>
-      {#each routes as r (r.id)}
-        <option value={r.id}>{r.id}</option>
-      {/each}
-      {#if !configured}
-        <option value={selected}>{selected} (not configured)</option>
-      {/if}
-    </select>
-    <label for="sg-timeout">timeout (s)</label>
-    <input
-      id="sg-timeout"
-      class="num"
-      type="number"
-      min="1"
-      value={timeout}
-      disabled={busy}
-      onchange={onTimeoutChange}
-      {...noAutofill}
-    />
-  </div>
-
-  {#if !configured}
-    <div class="sub row-head">
-      <span class="badge warn">not configured</span>
-      <span>
-        This route is not in the config — doctor's safeguards-review warns until you
-        point at a configured route or turn this off.
-      </span>
-    </div>
-  {:else if noEnabledTarget}
-    <div class="sub row-head">
-      <span class="badge warn">no enabled target</span>
-      <span>
-        This route has no enabled target, so every review with pending tool calls comes
-        back unsupported. Enable a target or pick another route.
-      </span>
-    </div>
-  {/if}
-
-  {#if safeguards !== null}
-    <div class="actions">
-      <button class="ghost bad" onclick={() => onRemove()} disabled={busy}>
-        Remove [safeguards]
-      </button>
-    </div>
-  {/if}
 </div>

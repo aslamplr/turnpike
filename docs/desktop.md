@@ -555,8 +555,8 @@ rules of equal specificity over one class is a coin toss on which stylesheet lan
   `routes-affinity-shape` and `routes-peak-hours` name a set-but-unengaging one.
   Under the routes sits the **Auto mode checks** card (`config/Safeguards.svelte`),
   editing the top-level `[safeguards]` block through `set-safeguards` /
-  `remove-safeguards` and attributed to the Routes panel (both cards share the
-  panel's `unsaved` marker). The review-route select offers Off plus every
+  `remove-safeguards` and attributed to the Routes panel, so the Routes heading's
+  `unsaved` badge and the rail dot cover both cards. The review-route select offers Off plus every
   configured route id and a timeout input (default 30 s); `Remove [safeguards]`
   appears only when the table exists. A stored `review_route` that does not
   resolve — an unknown id, or a route with no enabled target — stays visible and
