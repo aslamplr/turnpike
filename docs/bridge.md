@@ -178,6 +178,10 @@ status-derived `type` (`anthropic_error_type` — `500..=599 → api_error`,
   a `tool_use` block; subsequent fragments for the same index accumulate as
   `input_json_delta` `partial_json`. Tool-call `arguments` arrive split across
   chunks, exactly like Anthropic's own `input_json_delta` in reverse.
+  Interleaved fragments for parallel tool calls are not supported: a fragment
+  for a block that is no longer open is dropped (OpenAI-compatible providers
+  stream tool calls sequentially in practice, and a closed block cannot be
+  reopened in Anthropic's grammar).
 - Usage-bearing chunks (or a final choices-less chunk from
   `stream_options.include_usage`) are stashed and reported on the terminating
   `message_delta`. If the provider died without a `finish_reason`,

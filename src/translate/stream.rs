@@ -182,6 +182,14 @@ impl StreamConverter {
         self.errored
     }
 
+    /// True once a `defer_finish` stream has seen its `finish_reason` and is
+    /// waiting for the caller to close it with [`finish_message`]. A transport
+    /// error after this point is end-of-stream, not a failed turn: the content
+    /// and stop reason are complete.
+    pub fn awaiting_finish(&self) -> bool {
+        self.defer_finish && self.iteration_stop.is_some() && !self.finished
+    }
+
     /// Emit the terminal error event and mark the stream done.
     ///
     /// The HTTP response is committed — status 200, `text/event-stream` — and
@@ -402,31 +410,32 @@ impl StreamConverter {
         if self.finished {
             return Vec::new();
         }
+        // An upstream carries its own failures in-band — a data chunk with an
+        // `error` field and no choices to translate. The response is
+        // committed and may already have blocks on the wire, so the only
+        // honest grammar left is a terminal error event; swallowing the chunk
+        // would end the stream with a `message_stop` that reported success.
+        // Checked before the deferred-finish guard below so a post-finish_reason
+        // error chunk still terminates the stream rather than being dropped.
+        if let Some((etype, msg)) = in_band_error(chunk) {
+            let etype = etype.as_deref().unwrap_or("api_error");
+            return self.error_event(etype, &msg);
+        }
         if self.defer_finish && self.iteration_stop.is_some() {
             // Past a deferred `finish_reason` the iteration is complete — the
             // non-deferred path drops these chunks via `finished` too. The one
             // exception is a trailing usage-only chunk (`include_usage`
             // ordering), which still refines the held iteration's usage.
-            let usage_only = chunk.get("error").is_none()
-                && chunk
-                    .get("choices")
-                    .and_then(Value::as_array)
-                    .is_none_or(|c| c.is_empty());
+            let usage_only = chunk
+                .get("choices")
+                .and_then(Value::as_array)
+                .is_none_or(|c| c.is_empty());
             if usage_only {
                 if let Some(u) = chunk.get("usage").filter(|u| !u.is_null()) {
                     self.iteration_usage = Some(anthropic_usage(u));
                 }
             }
             return Vec::new();
-        }
-        // An upstream carries its own failures in-band — a data chunk with an
-        // `error` field and no choices to translate. The response is
-        // committed and may already have blocks on the wire, so the only
-        // honest grammar left is a terminal error event; swallowing the chunk
-        // would end the stream with a `message_stop` that reported success.
-        if let Some((etype, msg)) = in_band_error(chunk) {
-            let etype = etype.as_deref().unwrap_or("api_error");
-            return self.error_event(etype, &msg);
         }
         let mut events = Vec::new();
 
@@ -596,7 +605,12 @@ impl StreamConverter {
                         // A fragment for a tool block that a text or reasoning
                         // transition already closed must not emit a delta onto
                         // the stopped index — deltas target only the open block
-                        // — nor enter the captured args the reviewer sees.
+                        // — nor enter the captured args the reviewer sees. A
+                        // provider that interleaves fragments for parallel tool
+                        // calls after another tool block opened is dropped here
+                        // too: OpenAI-compatible providers stream tool calls
+                        // sequentially in practice, and a closed block cannot
+                        // be reopened in Anthropic's grammar.
                         if matches!(self.open_block, Some(OpenBlock::Tool(i)) if i == idx) {
                             if self.capture_tool_uses {
                                 t.args.push_str(args);
@@ -1455,6 +1469,23 @@ mod tests {
             "got: {tail}"
         );
         assert!(tail.contains(r#""stop_sequence":"STOP""#), "got: {tail}");
+    }
+
+    #[test]
+    fn a_post_finish_in_band_error_still_terminates_as_an_error() {
+        // The deferred-finish guard must not swallow an in-band error chunk
+        // that arrives after finish_reason — the upstream is reporting a
+        // failure, not trailing usage.
+        let mut c = StreamConverter::new("msg_1".into(), "m".into(), 0).defer_finish(true);
+        let _ = c.process(&chunk(json!({"content": "hi"}), Some("stop")));
+        assert!(c.awaiting_finish());
+        let all = c.process(&json!({
+            "error": {"message": "overloaded", "type": "overloaded_error"}
+        }));
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].name, "error");
+        assert_eq!(all[0].data["error"]["type"], "overloaded_error");
+        assert!(c.errored());
     }
 
     #[test]

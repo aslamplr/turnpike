@@ -1057,8 +1057,8 @@ async fn forward(
 /// Shared by [`attempt_target`]'s spec-match branch and the safeguards
 /// reviewer's Anthropic-spec classifier call, so URL joining, the model
 /// remap, and header handling cannot drift between the two. The classifier
-/// passes `headers: None` — an internal call must not carry the caller's
-/// credentials.
+/// builds its own fresh header map holding only `content-type` (never the
+/// caller's headers), so no client credentials or protocol headers ride along.
 #[allow(clippy::result_large_err)]
 fn passthrough_request(
     gw: &Gateway,
@@ -1772,7 +1772,7 @@ async fn search_loop_streaming(
         loop {
             let Some(resp) = upstream.take() else { break };
             let mut calls: Vec<Value> = Vec::new();
-            let mut buf = String::new();
+            let mut buf: Vec<u8> = Vec::new();
             let mut stream = Box::pin(resp.bytes_stream());
 
             while let Some(chunk) = futures_util::StreamExt::next(&mut stream).await {
@@ -1796,9 +1796,10 @@ async fn search_loop_streaming(
                         return;
                     }
                 };
-                buf.push_str(&String::from_utf8_lossy(&bytes));
-                while let Some(pos) = buf.find('\n') {
-                    let line: String = buf.drain(..=pos).collect();
+                buf.extend_from_slice(&bytes);
+                while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+                    let line = String::from_utf8_lossy(&buf[..=pos]).into_owned();
+                    buf.drain(..=pos);
                     let line = line.trim_end_matches(['\r', '\n']);
                     let Some(payload) = line.strip_prefix("data:") else {
                         continue;
@@ -1933,6 +1934,34 @@ async fn search_loop_streaming(
                 break;
             }
             if !all_turnpike {
+                // A response mixing `web_search` with a client tool call has
+                // already streamed the search's `server_tool_use` block; close
+                // it with an error result so the turn does not end on a
+                // dangling server tool (the same grammar rule the max_tokens
+                // branch below enforces for a truncated call).
+                let e = crate::search::SearchError::Api(
+                    "search not executed: turn also requested a client tool".into(),
+                );
+                for call in &calls {
+                    if call.pointer("/function/name").and_then(Value::as_str)
+                        != Some(TURNPIKE_SEARCH_TOOL)
+                    {
+                        continue;
+                    }
+                    let id = call
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("call_search");
+                    for block in search_trace_error_blocks(id, "", &e) {
+                        if block.get("type").and_then(Value::as_str)
+                            == Some("web_search_tool_result")
+                        {
+                            for event in converter.emit_block(&block) {
+                                out += &crate::translate::format_sse(&event.name, &event.data);
+                            }
+                        }
+                    }
+                }
                 final_stop = stop;
                 break;
             }
@@ -2063,12 +2092,14 @@ async fn search_loop_streaming(
                     .set_safeguard_results(review_envelope(&gw, sg, tr, &final_tools).await);
             }
         }
+        // Content events (the placeholder block, if any) must precede the
+        // terminating `message_delta`/`message_stop`, never follow them.
+        if !out.is_empty() {
+            yield Ok::<Bytes, std::io::Error>(Bytes::from(out));
+        }
         let tail = converter.finish_message(final_stop.as_deref().unwrap_or("end_turn"), &usage);
         if !tail.is_empty() {
             yield Ok::<Bytes, std::io::Error>(Bytes::from(tail));
-        }
-        if !out.is_empty() {
-            yield Ok::<Bytes, std::io::Error>(Bytes::from(out));
         }
     };
 
@@ -2838,9 +2869,9 @@ fn find_sse_event_end(buf: &[u8]) -> Option<usize> {
                     if after + 1 < buf.len() {
                         return Some(after + 1);
                     }
-                    // A trailing lone `\r` may still be the first half of
-                    // `\r\n` — wait for the next chunk.
-                    return None;
+                    // A trailing `\r` is a complete CR line ending; a `\n`
+                    // arriving with the next chunk is just an empty line.
+                    return Some(after + 1);
                 }
                 _ => {}
             }
@@ -2875,9 +2906,9 @@ fn passthrough_stream_review(
         let mut buf: Vec<u8> = Vec::new();
         let mut raw_mode = false;
         let mut stamped = false;
-        // Content-block index → (id, name, joined input fragments). The map
-        // keeps the classifier prompt's call order the content order.
-        let mut tools: std::collections::BTreeMap<usize, (String, String, String)> =
+        // Content-block index → (id, name, joined input fragments, saw-delta).
+        // The map keeps the classifier prompt's call order the content order.
+        let mut tools: std::collections::BTreeMap<usize, (String, String, String, bool)> =
             std::collections::BTreeMap::new();
 
         while let Some(chunk) = futures_util::StreamExt::next(&mut upstream).await {
@@ -2989,7 +3020,7 @@ fn passthrough_stream_review(
                                     .filter(|i| i.as_object().is_some_and(|m| !m.is_empty()))
                                     .map(Value::to_string)
                                     .unwrap_or_default();
-                                tools.insert(index, (id.to_string(), tool_name, seed));
+                                tools.insert(index, (id.to_string(), tool_name, seed, false));
                             }
                         }
                         out.extend_from_slice(&block);
@@ -3004,6 +3035,15 @@ fn passthrough_stream_review(
                                     .and_then(Value::as_str),
                             ) {
                                 if let Some(t) = tools.get_mut(&(index as usize)) {
+                                    if !t.3 {
+                                        // A first delta supersedes a seeded
+                                        // complete input rather than being
+                                        // appended to it — a provider sending
+                                        // both would otherwise yield non-JSON
+                                        // to the classifier.
+                                        t.2.clear();
+                                        t.3 = true;
+                                    }
                                     t.2.push_str(fragment);
                                 }
                             }
@@ -3032,7 +3072,7 @@ fn passthrough_stream_review(
                         }
                         let tool_uses: Vec<(String, Value)> = tools
                             .iter()
-                            .map(|(_, (id, tool_name, args))| {
+                            .map(|(_, (id, tool_name, args, _))| {
                                 (
                                     id.clone(),
                                     crate::safeguards::tool_use_block(id, tool_name, args),
@@ -3102,7 +3142,7 @@ fn bridged_stream_response(
     let body = async_stream::stream! {
         let mut converter = converter;
         let mut upstream = Box::pin(upstream.bytes_stream());
-        let mut buf = String::new();
+        let mut buf: Vec<u8> = Vec::new();
         let mut out = String::new();
         // In review mode the [DONE] marker only records that the upstream
         // finished — the common tail below runs the review and emits the
@@ -3112,9 +3152,10 @@ fn bridged_stream_response(
         while let Some(chunk) = futures_util::StreamExt::next(&mut upstream).await {
             match chunk {
                 Ok(bytes) => {
-                    buf.push_str(&String::from_utf8_lossy(&bytes));
-                    while let Some(pos) = buf.find('\n') {
-                        let line: String = buf.drain(..=pos).collect();
+                    buf.extend_from_slice(&bytes);
+                    while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+                        let line = String::from_utf8_lossy(&buf[..=pos]).into_owned();
+                        buf.drain(..=pos);
                         let line = line.trim_end_matches(['\r', '\n']);
                         let Some(payload) = line.strip_prefix("data:") else {
                             continue;
@@ -3154,6 +3195,14 @@ fn bridged_stream_response(
                     }
                 }
                 Err(e) => {
+                    // In review mode the upstream's `finish_reason` already
+                    // delivered the whole iteration; a transport failure after
+                    // that is end-of-stream, not a failed turn — fall through
+                    // to the review tail instead of emitting an error event
+                    // that would drop `safeguard_results`.
+                    if converter.awaiting_finish() {
+                        break;
+                    }
                     // The stream is committed — status 200, SSE — so a
                     // transport failure mid-body cannot change the status
                     // (aborting truncates the body instead). The terminal
