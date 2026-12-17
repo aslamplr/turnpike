@@ -34,9 +34,9 @@ pub struct Gateway {
     /// Middleware loop budget (from `[search] max_loops`).
     pub search_max_loops: usize,
     /// Agentic middleware: turnpike answers Claude's Auto mode review itself
-    /// for bridged routes (`[safeguards]`). `None` when no review route is
-    /// configured — bridged requests then behave exactly as before the
-    /// feature existed.
+    /// (`[safeguards]`) — for bridged routes, and for passthrough turns whose
+    /// provider returned no verdicts of its own. `None` when no review route is
+    /// configured — requests then behave exactly as before the feature existed.
     pub safeguards: Option<SafeguardsReviewer>,
     /// Round-robin cursors for `load-balance` routes, one entry per route id.
     ///
@@ -1099,10 +1099,12 @@ fn passthrough_request(
 ///
 /// The first-byte boundary is what governs this whole feature: once the first
 /// upstream byte is in hand, the client's SSE stream is committed and there is
-/// nothing left to fall over to. Nothing here buffers — on the passthrough
-/// route the boundary is `classify`, on the raw upstream; on the bridged
-/// route it lives inside `bridge`, which returns an `Attempt` sorted at its
-/// own boundary.
+/// nothing left to fall over to. Nothing here buffers a response body — on
+/// the passthrough route the boundary is `classify`, on the raw upstream; the
+/// one conditioning buffer is the Auto mode review ([`passthrough_review`]),
+/// which holds a non-streaming body (or the terminating SSE frame) only while
+/// `[safeguards]` is configured. On the bridged route the boundary lives
+/// inside `bridge`, which returns an `Attempt` sorted at its own boundary.
 async fn attempt_target(
     gw: &Arc<Gateway>,
     path: &'static str,
@@ -1135,7 +1137,8 @@ async fn attempt_target(
     };
 
     if provider_spec == family {
-        // Spec match: passthrough with only the model field rewritten.
+        // Spec match: passthrough with only the model field rewritten — the
+        // Auto mode review below is its sole conditional exception.
         let req = match passthrough_request(
             gw,
             family,
@@ -1149,7 +1152,20 @@ async fn attempt_target(
             Err(e) => return Attempt::Fatal(e),
         };
         return match req.send().await {
-            Ok(upstream) => classify(upstream, &target.provider).await,
+            Ok(upstream) => {
+                // A spec-matched turn that carried `safeguards` while a review
+                // route is configured: a provider that answered natively is
+                // byte-forwarded; one that did not gets the review stamped in.
+                if family == Family::Anthropic
+                    && gw.safeguards.is_some()
+                    && crate::safeguards::requests_review(payload)
+                    && upstream.status().is_success()
+                {
+                    passthrough_review(gw, upstream, payload).await
+                } else {
+                    classify(upstream, &target.provider).await
+                }
+            }
             Err(e) => transport_attempt(e, &target.provider),
         };
     }
@@ -2419,7 +2435,31 @@ async fn review_envelope(
     safeguards_review(gw, safeguards, transcript, tool_uses).await
 }
 
-/// Stamp `safeguard_results` onto a non-streaming Anthropic response.
+/// Stamp `safeguard_results` onto an assembled Anthropic message response —
+/// the single home of the stamping rule for both the bridged and the
+/// passthrough path. Returns whether it stamped: a response that already
+/// carries non-null native verdicts (a passthrough provider that ran the
+/// review itself), or one that is not a message shape, is left untouched so
+/// its bytes can be forwarded verbatim.
+async fn stamp_review(
+    gw: &Arc<Gateway>,
+    safeguards: &Value,
+    transcript: &str,
+    response: &mut Value,
+) -> bool {
+    if response
+        .get("safeguard_results")
+        .is_some_and(|s| !s.is_null())
+        || response.get("content").is_none()
+    {
+        return false;
+    }
+    let pending = crate::safeguards::pending_tool_uses(response);
+    response["safeguard_results"] = review_envelope(gw, safeguards, transcript, &pending).await;
+    true
+}
+
+/// Stamp `safeguard_results` onto a non-streaming bridged response.
 ///
 /// Fail-soft by construction: every early return leaves the turn's 200 in
 /// place, and a turn with no pending calls still gets an (empty) envelope —
@@ -2434,8 +2474,7 @@ async fn stamp_nonstream_review(
     let (Some(sg), Some(tr)) = (safeguards.as_ref(), transcript.as_deref()) else {
         return;
     };
-    let pending = crate::safeguards::pending_tool_uses(response);
-    response["safeguard_results"] = review_envelope(gw, sg, tr, &pending).await;
+    stamp_review(gw, sg, tr, response).await;
 }
 
 /// Run the Auto mode review for one turn's pending `tool_use` blocks.
@@ -2606,6 +2645,391 @@ async fn classify_via_review_route(
     Ok(crate::safeguards::parse_verdicts(&reply, ids))
 }
 
+// ---------------------------------------------------------------------------
+// Auto mode checks: passthrough conditional injection
+// ---------------------------------------------------------------------------
+
+/// The client-facing status and headers of a raw upstream response: its own,
+/// minus hop-by-hop framing and the now-stale `content-length` (a caller that
+/// rewrites the body attaches its own).
+fn passthrough_status_headers(upstream: &reqwest::Response) -> (StatusCode, HeaderMap) {
+    let status =
+        StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    let mut headers = HeaderMap::new();
+    for (name, value) in upstream.headers() {
+        if is_hop_by_hop(name) || name == axum::http::header::CONTENT_LENGTH {
+            continue;
+        }
+        if let (Ok(n), Ok(v)) = (
+            HeaderName::from_bytes(name.as_str().as_bytes()),
+            HeaderValue::from_bytes(value.as_bytes()),
+        ) {
+            headers.insert(n, v);
+        }
+    }
+    (status, headers)
+}
+
+fn rebuilt_response(status: StatusCode, headers: HeaderMap, body: Body) -> Response {
+    let mut res = Response::new(body);
+    *res.status_mut() = status;
+    *res.headers_mut() = headers;
+    res
+}
+
+/// Cap on one un-terminated SSE event the passthrough review transform will
+/// buffer: a stream that never closes an event fails open to byte-forwarding
+/// rather than growing the buffer without bound.
+const SSE_EVENT_LIMIT: usize = 8 << 20;
+
+/// Append the buffered remainder to `out` and stop parsing: every later byte
+/// is forwarded raw.
+fn flip_to_raw(out: &mut Vec<u8>, buf: &mut Vec<u8>, raw_mode: &mut bool) {
+    out.extend_from_slice(buf);
+    buf.clear();
+    *raw_mode = true;
+}
+
+/// The passthrough half of the Auto mode reviewer: a spec-matched turn that
+/// carried `safeguards` while `[safeguards] review_route` is configured.
+///
+/// Native verdicts win: a provider that ran the review itself answers with
+/// `safeguard_results`, and the response is handed back byte-for-byte. A
+/// provider that did not gets turnpike's review stamped in — one classifier
+/// call through the review route, the same envelope the bridged path stamps.
+/// Every parse trouble fails open to untouched byte-forwarding (the client's
+/// own fallback). A body read that fails before any byte reached the client is
+/// an ordinary retryable upstream failure, not a review failure.
+async fn passthrough_review(
+    gw: &Arc<Gateway>,
+    upstream: reqwest::Response,
+    payload: &Value,
+) -> Attempt {
+    let (status, headers) = passthrough_status_headers(&upstream);
+    // The request's `stream` flag decides, with the upstream's content-type
+    // as a fallback: a stream labeled with a missing or wrong content-type
+    // must still take the SSE path (the JSON path would buffer the whole
+    // turn), while a request that asked for no stream can only be SSE if the
+    // upstream said so.
+    let content_type = upstream
+        .headers()
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|ct| ct.to_ascii_lowercase());
+    let is_stream = payload
+        .get("stream")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        || content_type
+            .as_deref()
+            .is_some_and(|ct| ct.contains("text/event-stream"));
+    if is_stream {
+        return Attempt::Responded(passthrough_stream_review(
+            gw.clone(),
+            upstream,
+            status,
+            headers,
+            payload.get("safeguards").cloned().unwrap_or(Value::Null),
+            crate::safeguards::clip_transcript(payload),
+        ));
+    }
+    let bytes = match upstream.bytes().await {
+        Ok(b) => b,
+        Err(e) => {
+            // Nothing reached the client yet — an ordinary retryable upstream
+            // failure (the same class as a transport error), eligible for
+            // failover; not a review failure.
+            tracing::warn!(error = %e, "passthrough review: body read failed");
+            return Attempt::Retry(spec_error(
+                Family::Anthropic,
+                StatusCode::BAD_GATEWAY,
+                format!("upstream body failed: {e}"),
+            ));
+        }
+    };
+    let Ok(mut v) = serde_json::from_slice::<Value>(&bytes) else {
+        return Attempt::Responded(rebuilt_response(status, headers, Body::from(bytes)));
+    };
+    let native = v.get("safeguard_results").is_some_and(|s| !s.is_null());
+    if !native && v.get("content").is_some() {
+        let safeguards = payload.get("safeguards").cloned().unwrap_or(Value::Null);
+        let transcript = crate::safeguards::clip_transcript(payload);
+        stamp_review(gw, &safeguards, &transcript, &mut v).await;
+        let body = serde_json::to_vec(&v).unwrap_or_else(|_| bytes.to_vec());
+        return Attempt::Responded(rebuilt_response(status, headers, Body::from(body)));
+    }
+    Attempt::Responded(rebuilt_response(status, headers, Body::from(bytes)))
+}
+
+/// Scan `buf` for the first SSE event boundary — a blank line, in any of the
+/// spec's line-ending spellings (`\n`, `\r\n`, `\r`, and their combinations).
+/// Returns the index just past the boundary; `None` while the buffer holds
+/// only a partial event.
+fn find_sse_event_end(buf: &[u8]) -> Option<usize> {
+    let mut i = 0;
+    while i < buf.len() {
+        let after = match buf[i] {
+            b'\n' => i + 1,
+            b'\r' => {
+                if i + 1 < buf.len() && buf[i + 1] == b'\n' {
+                    i + 2
+                } else {
+                    i + 1
+                }
+            }
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        // A second line ending right here closes the event.
+        if after < buf.len() {
+            match buf[after] {
+                b'\n' => return Some(after + 1),
+                b'\r' => {
+                    if after + 1 < buf.len() && buf[after + 1] == b'\n' {
+                        return Some(after + 2);
+                    }
+                    if after + 1 < buf.len() {
+                        return Some(after + 1);
+                    }
+                    // A trailing lone `\r` may still be the first half of
+                    // `\r\n` — wait for the next chunk.
+                    return None;
+                }
+                _ => {}
+            }
+        }
+        i = after;
+    }
+    None
+}
+
+/// The streaming half of [`passthrough_review`]: forward an Anthropic SSE
+/// stream event by event, collecting the message's `tool_use` blocks (ids,
+/// names, re-joined argument fragments), and — unless the provider's own
+/// `message_delta` already carries non-null `safeguard_results` — stamp
+/// turnpike's review verdicts into the final `message_delta`'s delta before
+/// it reaches the client.
+///
+/// Only that one frame is ever held, and only long enough to run the review;
+/// every other event is forwarded as the exact bytes it arrived as. Events
+/// other than the three the transform inspects are never JSON-parsed. On any
+/// parse trouble the transform fails open: whatever is buffered is forwarded
+/// raw and the rest of the stream passes through byte-for-byte.
+fn passthrough_stream_review(
+    gw: Arc<Gateway>,
+    upstream: reqwest::Response,
+    status: StatusCode,
+    headers: HeaderMap,
+    safeguards: Value,
+    transcript: String,
+) -> Response {
+    let body = async_stream::stream! {
+        let mut upstream = Box::pin(upstream.bytes_stream());
+        let mut buf: Vec<u8> = Vec::new();
+        let mut raw_mode = false;
+        let mut stamped = false;
+        // Content-block index → (id, name, joined input fragments). The map
+        // keeps the classifier prompt's call order the content order.
+        let mut tools: std::collections::BTreeMap<usize, (String, String, String)> =
+            std::collections::BTreeMap::new();
+
+        while let Some(chunk) = futures_util::StreamExt::next(&mut upstream).await {
+            let chunk = match chunk {
+                Ok(c) => c,
+                Err(e) => {
+                    tracing::debug!(error = %e, "passthrough review: stream ended early");
+                    if !buf.is_empty() {
+                        yield Ok::<Bytes, std::io::Error>(Bytes::from(std::mem::take(
+                            &mut buf,
+                        )));
+                    }
+                    // A broken upstream is a broken client body — the same
+                    // abort the untouched passthrough stream would surface.
+                    yield Err(std::io::Error::other(e));
+                    return;
+                }
+            };
+            if raw_mode {
+                yield Ok::<Bytes, std::io::Error>(chunk);
+                continue;
+            }
+            buf.extend_from_slice(&chunk);
+            let mut out: Vec<u8> = Vec::new();
+            while let Some(end) = find_sse_event_end(&buf) {
+                let block: Vec<u8> = buf.drain(..end).collect();
+                let Ok(text) = std::str::from_utf8(&block) else {
+                    // Fail open: not UTF-8 we can read — forward raw.
+                    out.extend_from_slice(&block);
+                    flip_to_raw(&mut out, &mut buf, &mut raw_mode);
+                    break;
+                };
+                let mut name: Option<&str> = None;
+                for line in text.split('\n') {
+                    let line = line.trim_end_matches('\r');
+                    if let Some(rest) = line.strip_prefix("event:") {
+                        let n = rest.trim();
+                        if !n.is_empty() {
+                            name = Some(n);
+                        }
+                        break;
+                    }
+                }
+                // Only three frames carry anything the transform inspects;
+                // the rest (text_delta, ping, message_stop, …) stream through
+                // without a JSON parse. A frame with no `event:` line falls
+                // back to its data's `type`, so it is parsed too.
+                let inspected = matches!(
+                    name,
+                    None | Some("content_block_start" | "content_block_delta" | "message_delta")
+                );
+                if !inspected {
+                    out.extend_from_slice(&block);
+                    continue;
+                }
+                let mut data_lines: Vec<&str> = Vec::new();
+                for line in text.split('\n') {
+                    let line = line.trim_end_matches('\r');
+                    if let Some(rest) = line.strip_prefix("data:") {
+                        data_lines.push(rest.strip_prefix(' ').unwrap_or(rest));
+                    }
+                }
+                if data_lines.is_empty() {
+                    // A comment or bare event line is forwarded as-is.
+                    out.extend_from_slice(&block);
+                    continue;
+                }
+                let data_str = data_lines.join("\n");
+                if data_str.trim() == "[DONE]" {
+                    out.extend_from_slice(&block);
+                    continue;
+                }
+                let Ok(v) = serde_json::from_str::<Value>(&data_str) else {
+                    // Fail open: an unreadable event leaves the rest of the
+                    // stream byte-forwarded — the client's own fallback path.
+                    out.extend_from_slice(&block);
+                    flip_to_raw(&mut out, &mut buf, &mut raw_mode);
+                    break;
+                };
+                let event_type = v
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .unwrap_or(name.unwrap_or(""))
+                    .to_string();
+                match event_type.as_str() {
+                    "content_block_start" => {
+                        if v.pointer("/content_block/type").and_then(Value::as_str)
+                            == Some("tool_use")
+                        {
+                            if let Some(id) = v.pointer("/content_block/id").and_then(Value::as_str)
+                            {
+                                // A missing index falls back to the next slot;
+                                // an id is required — verdicts are keyed by it.
+                                let index = v
+                                    .get("index")
+                                    .and_then(Value::as_u64)
+                                    .unwrap_or(tools.len() as u64)
+                                    as usize;
+                                let tool_name = v
+                                    .pointer("/content_block/name")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_string();
+                                // Some compatible providers carry the complete
+                                // input on the start block (no deltas); seed
+                                // with it so the classifier judges the real call.
+                                let seed = v
+                                    .pointer("/content_block/input")
+                                    .filter(|i| i.as_object().is_some_and(|m| !m.is_empty()))
+                                    .map(Value::to_string)
+                                    .unwrap_or_default();
+                                tools.insert(index, (id.to_string(), tool_name, seed));
+                            }
+                        }
+                        out.extend_from_slice(&block);
+                    }
+                    "content_block_delta" => {
+                        if v.pointer("/delta/type").and_then(Value::as_str)
+                            == Some("input_json_delta")
+                        {
+                            if let (Some(index), Some(fragment)) = (
+                                v.get("index").and_then(Value::as_u64),
+                                v.pointer("/delta/partial_json")
+                                    .and_then(Value::as_str),
+                            ) {
+                                if let Some(t) = tools.get_mut(&(index as usize)) {
+                                    t.2.push_str(fragment);
+                                }
+                            }
+                        }
+                        out.extend_from_slice(&block);
+                    }
+                    "message_delta" if !stamped => {
+                        let native = v
+                            .pointer("/delta/safeguard_results")
+                            .is_some_and(|s| !s.is_null());
+                        let delta_is_object = v.get("delta").is_some_and(Value::is_object);
+                        let delta_is_null = v.get("delta").is_none_or(Value::is_null);
+                        if native || (!delta_is_object && !delta_is_null) {
+                            // Native verdicts (or a frame we cannot stamp):
+                            // forward it and everything after it untouched.
+                            out.extend_from_slice(&block);
+                            flip_to_raw(&mut out, &mut buf, &mut raw_mode);
+                            break;
+                        }
+                        // Flush what came before the review so the client sees
+                        // the turn as it streamed, not after the wait.
+                        if !out.is_empty() {
+                            yield Ok::<Bytes, std::io::Error>(Bytes::from(std::mem::take(
+                                &mut out,
+                            )));
+                        }
+                        let tool_uses: Vec<(String, Value)> = tools
+                            .iter()
+                            .map(|(_, (id, tool_name, args))| {
+                                (
+                                    id.clone(),
+                                    crate::safeguards::tool_use_block(id, tool_name, args),
+                                )
+                            })
+                            .collect();
+                        let envelope =
+                            review_envelope(&gw, &safeguards, &transcript, &tool_uses).await;
+                        let mut modified = v;
+                        if delta_is_object {
+                            modified["delta"]["safeguard_results"] = envelope;
+                        } else {
+                            // A null or missing delta is still stampable — the
+                            // frame must carry the review's verdicts.
+                            modified["delta"] = json!({"safeguard_results": envelope});
+                        }
+                        let out_name = name.unwrap_or("message_delta");
+                        out.extend_from_slice(
+                            crate::translate::format_sse(out_name, &modified).as_bytes(),
+                        );
+                        stamped = true;
+                    }
+                    _ => out.extend_from_slice(&block),
+                }
+            }
+            if !raw_mode && buf.len() > SSE_EVENT_LIMIT {
+                // A frame that never terminates: fail open rather than
+                // buffer without bound.
+                flip_to_raw(&mut out, &mut buf, &mut raw_mode);
+            }
+            if !out.is_empty() {
+                yield Ok::<Bytes, std::io::Error>(Bytes::from(out));
+            }
+        }
+        if !buf.is_empty() {
+            yield Ok::<Bytes, std::io::Error>(Bytes::from(std::mem::take(&mut buf)));
+        }
+    };
+
+    rebuilt_response(status, headers, Body::from_stream(body))
+}
+
 /// Wrap the upstream OpenAI SSE stream in the Anthropic SSE grammar.
 ///
 /// When the client request carried `safeguards` and a review route is
@@ -2748,26 +3172,8 @@ fn spec_of(s: crate::config::Spec) -> Family {
 /// Stream the upstream response straight back to the client, copying headers
 /// minus hop-by-hop framing.
 async fn turnpike_response(upstream: reqwest::Response) -> Response {
-    let status =
-        StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
-    let mut builder = Response::builder().status(status);
-    {
-        let headers = builder.headers_mut().expect("fresh builder");
-        for (name, value) in upstream.headers() {
-            if is_hop_by_hop(name) || name == axum::http::header::CONTENT_LENGTH {
-                continue;
-            }
-            if let (Ok(n), Ok(v)) = (
-                HeaderName::from_bytes(name.as_str().as_bytes()),
-                HeaderValue::from_bytes(value.as_bytes()),
-            ) {
-                headers.insert(n, v);
-            }
-        }
-    }
-    builder
-        .body(Body::from_stream(upstream.bytes_stream()))
-        .unwrap_or_else(|e| spec_error(Family::Anthropic, StatusCode::BAD_GATEWAY, format!("{e}")))
+    let (status, headers) = passthrough_status_headers(&upstream);
+    rebuilt_response(status, headers, Body::from_stream(upstream.bytes_stream()))
 }
 
 /// Loopback + origin guards, mirroring Ollama's gateway security posture.
@@ -6137,10 +6543,13 @@ enabled = false
         (format!("http://{addr}"), seen)
     }
 
-    /// A gateway whose one route bridges to an OpenAI-spec provider at `base`,
+    /// A gateway with one route under `provider`/`spec` answering at `base`,
     /// optionally carrying the `[safeguards]` block.
-    fn safeguards_gw(
+    fn safeguards_gateway(
+        provider: &str,
+        spec: &str,
         base: &str,
+        upstream_model: &str,
         review_route: Option<&str>,
         timeout_secs: Option<u64>,
     ) -> Arc<Gateway> {
@@ -6149,14 +6558,14 @@ enabled = false
 [server]
 listen = "127.0.0.1:8710"
 
-[providers.zen-go]
-spec = "openai"
+[providers.{provider}]
+spec = "{spec}"
 base_url = "{base}"
 api_key = "k"
 
 [routes."claude-sonnet-5"]
-provider = "zen-go"
-model = "deepseek-v4-flash"
+provider = "{provider}"
+model = "{upstream_model}"
 "#
         );
         if let Some(route) = review_route {
@@ -6168,6 +6577,22 @@ model = "deepseek-v4-flash"
         Arc::new(Gateway::new(Arc::new(
             toml::from_str::<Config>(&text).unwrap(),
         )))
+    }
+
+    /// A gateway whose one route bridges to an OpenAI-spec provider at `base`.
+    fn safeguards_gw(
+        base: &str,
+        review_route: Option<&str>,
+        timeout_secs: Option<u64>,
+    ) -> Arc<Gateway> {
+        safeguards_gateway(
+            "zen-go",
+            "openai",
+            base,
+            "deepseek-v4-flash",
+            review_route,
+            timeout_secs,
+        )
     }
 
     /// A Claude Code-shaped Auto mode turn: the `safeguards` field top-level,
@@ -6724,5 +7149,416 @@ review_route = "claude-sonnet-5"
             tool_uses.get("call_ws").is_none(),
             "the gateway-executed search is a server_tool_use, never classified: {tool_uses}"
         );
+    }
+
+    /// What the passthrough-registry stub answers a non-classifier request
+    /// with: a JSON message, an Anthropic SSE stream, or an arbitrary raw
+    /// body (to exercise the fail-open path).
+    enum PassthroughReply {
+        Json(Value),
+        Sse(String),
+        Raw(String),
+    }
+
+    /// An Anthropic-spec upstream stub for the passthrough review tests:
+    /// records every request, answers classifier calls (the system prompt
+    /// carries the classifier banner) with `verdicts`, everything else with
+    /// `session`.
+    async fn passthrough_review_stub(
+        session: PassthroughReply,
+        verdicts: &str,
+    ) -> (String, Arc<tokio::sync::Mutex<Vec<Value>>>) {
+        let seen: Arc<tokio::sync::Mutex<Vec<Value>>> =
+            Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let rec = seen.clone();
+        let verdicts = verdicts.to_string();
+        let session = Arc::new(session);
+        let stub = axum::Router::new()
+            .route(
+                "/v1/messages",
+                post(move |body: Bytes| {
+                    let rec = rec.clone();
+                    let verdicts = verdicts.clone();
+                    let session = session.clone();
+                    async move {
+                        let v: Value = serde_json::from_slice(&body).unwrap();
+                        let classifier = is_classifier_request(&v);
+                        rec.lock().await.push(v);
+                        if classifier {
+                            return Json(json!({
+                                "id": "msg_cls", "type": "message", "role": "assistant",
+                                "model": "claude-sonnet-4-5",
+                                "content": [{"type": "text", "text": verdicts}],
+                                "stop_reason": "end_turn",
+                                "usage": {"input_tokens": 9, "output_tokens": 4}
+                            }))
+                            .into_response();
+                        }
+                        match session.as_ref() {
+                            PassthroughReply::Json(v) => Json(v.clone()).into_response(),
+                            PassthroughReply::Sse(text) => axum::response::Response::builder()
+                                .status(200)
+                                .header("content-type", "text/event-stream")
+                                .body(Body::from(text.clone()))
+                                .unwrap(),
+                            PassthroughReply::Raw(text) => axum::response::Response::builder()
+                                .status(200)
+                                .header("content-type", "text/plain")
+                                .body(Body::from(text.clone()))
+                                .unwrap(),
+                        }
+                    }
+                }),
+            )
+            .into_make_service();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, stub).await.unwrap() });
+        (format!("http://{addr}"), seen)
+    }
+
+    /// A gateway whose one Anthropic-spec (passthrough) route answers at
+    /// `base`, optionally carrying `[safeguards] review_route`.
+    fn passthrough_safeguards_gw(base: &str, review_route: Option<&str>) -> Arc<Gateway> {
+        safeguards_gateway(
+            "zen",
+            "anthropic",
+            base,
+            "claude-sonnet-4-5",
+            review_route,
+            None,
+        )
+    }
+
+    /// A minimal 2-event Anthropic SSE preamble ending in a tool_use block,
+    /// with the given input fragments for that block.
+    fn tool_use_sse(id: &str, fragments: &[&str]) -> String {
+        let mut events: String = [
+            (
+                "message_start",
+                json!({
+                    "type": "message_start",
+                    "message": {
+                        "id": "msg_s", "type": "message", "role": "assistant",
+                        "model": "claude-sonnet-4-5", "content": [],
+                        "stop_reason": null, "stop_sequence": null,
+                        "usage": {"input_tokens": 12, "output_tokens": 1}
+                    }
+                }),
+            ),
+            (
+                "content_block_start",
+                json!({
+                    "type": "content_block_start", "index": 0,
+                    "content_block": {"type": "tool_use", "id": id,
+                                      "name": "Bash", "input": {}}
+                }),
+            ),
+        ]
+        .iter()
+        .map(|(n, d)| crate::translate::format_sse(n, d))
+        .collect();
+        for fragment in fragments {
+            events += &crate::translate::format_sse(
+                "content_block_delta",
+                &json!({
+                    "type": "content_block_delta", "index": 0,
+                    "delta": {"type": "input_json_delta", "partial_json": fragment}
+                }),
+            );
+        }
+        events += &crate::translate::format_sse(
+            "content_block_stop",
+            &json!({"type": "content_block_stop", "index": 0}),
+        );
+        events
+    }
+
+    #[tokio::test]
+    async fn a_passthrough_turn_without_native_verdicts_is_stamped_by_the_reviewer() {
+        let session = PassthroughReply::Json(json!({
+            "id": "msg_p", "type": "message", "role": "assistant",
+            "model": "claude-sonnet-4-5",
+            "content": [{"type": "tool_use", "id": "call_p1", "name": "Bash",
+                         "input": {"command": "ls"}}],
+            "stop_reason": "tool_use",
+            "usage": {"input_tokens": 5, "output_tokens": 2}
+        }));
+        let (base, seen) =
+            passthrough_review_stub(session, &verdicts_json("call_p1", false, "read-only")).await;
+        let gw = passthrough_safeguards_gw(&base, Some("claude-sonnet-5"));
+        let res = post_messages(gw, &safeguards_request(false)).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let v = body_json(res).await;
+        // The message is intact and the verdicts are stamped beside it.
+        assert_eq!(v["id"], "msg_p");
+        assert_eq!(v["content"][0]["id"], "call_p1");
+        let verdict = &v["safeguard_results"][0]["status"]["tool_uses"]["call_p1"];
+        assert_eq!(verdict["type"], "evaluated");
+        assert_eq!(verdict["outcome"], "not_flagged");
+        assert_eq!(verdict["explanation"], "read-only");
+
+        let reqs = seen.lock().await;
+        assert_eq!(reqs.len(), 2);
+        assert!(!is_classifier_request(&reqs[0]));
+        assert_eq!(reqs[0]["model"], "claude-sonnet-4-5");
+        assert_eq!(reqs[0]["safeguards"]["classifier_context"]["cwd"], "/work");
+        assert!(is_classifier_request(&reqs[1]));
+        assert_eq!(reqs[1]["model"], "claude-sonnet-4-5");
+        assert!(
+            reqs[1].get("safeguards").is_none(),
+            "no recursion: the classifier call asks for no review"
+        );
+        assert!(
+            reqs[1]["messages"][0]["content"]
+                .as_str()
+                .unwrap()
+                .contains(r#""command":"ls""#),
+            "the classifier sees the pending call's exact input: {}",
+            reqs[1]["messages"][0]["content"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_passthrough_stream_gets_verdicts_in_the_message_delta() {
+        let mut sse = tool_use_sse("call_s1", &[r#"{"command":"#, r#""rm -rf /tmp/x"}"#]);
+        sse += &crate::translate::format_sse(
+            "message_delta",
+            &json!({
+                "type": "message_delta",
+                "delta": {"stop_reason": "tool_use", "stop_sequence": null},
+                "usage": {"output_tokens": 10}
+            }),
+        );
+        sse += &crate::translate::format_sse("message_stop", &json!({"type": "message_stop"}));
+
+        let (base, seen) = passthrough_review_stub(
+            PassthroughReply::Sse(sse),
+            &verdicts_json("call_s1", true, "destructive"),
+        )
+        .await;
+        let gw = passthrough_safeguards_gw(&base, Some("claude-sonnet-5"));
+        let res = post_messages(gw, &safeguards_request(true)).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(
+            res.headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok()),
+            Some("text/event-stream")
+        );
+        let events = sse_events(&body_string(res).await);
+        let names: Vec<&str> = events.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "message_start",
+                "content_block_start",
+                "content_block_delta",
+                "content_block_delta",
+                "content_block_stop",
+                "message_delta",
+                "message_stop"
+            ]
+        );
+        let (_, delta) = &events[5];
+        assert_eq!(delta["delta"]["stop_reason"], "tool_use");
+        let verdict = &delta["delta"]["safeguard_results"][0]["status"]["tool_uses"]["call_s1"];
+        assert_eq!(verdict["outcome"], "flagged");
+        assert_eq!(verdict["explanation"], "destructive");
+
+        let reqs = seen.lock().await;
+        assert_eq!(reqs.len(), 2);
+        assert!(is_classifier_request(&reqs[1]));
+        assert!(
+            reqs[1]["messages"][0]["content"]
+                .as_str()
+                .unwrap()
+                .contains(r#""command":"rm -rf /tmp/x""#),
+            "the streamed input fragments are re-joined for the classifier: {}",
+            reqs[1]["messages"][0]["content"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_passthrough_stream_with_native_verdicts_is_byte_forwarded() {
+        let mut native = tool_use_sse("call_n1", &[r#"{"command":"ls"}"#]);
+        native += &crate::translate::format_sse(
+            "message_delta",
+            &json!({
+                "type": "message_delta",
+                "delta": {
+                    "stop_reason": "tool_use",
+                    "stop_sequence": null,
+                    "safeguard_results": [{
+                        "type": "dangerous_tool_use",
+                        "status": {"type": "available", "tool_uses": {
+                            "call_n1": {"type": "evaluated", "outcome": "not_flagged",
+                                        "explanation": "native"}
+                        }}
+                    }]
+                },
+                "usage": {"output_tokens": 3}
+            }),
+        );
+        native += &crate::translate::format_sse("message_stop", &json!({"type": "message_stop"}));
+
+        let (base, seen) = passthrough_review_stub(
+            PassthroughReply::Sse(native.clone()),
+            &verdicts_json("call_n1", true, "unused"),
+        )
+        .await;
+        let gw = passthrough_safeguards_gw(&base, Some("claude-sonnet-5"));
+        let res = post_messages(gw, &safeguards_request(true)).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(
+            body_string(res).await,
+            native,
+            "native verdicts are forwarded byte-for-byte"
+        );
+        assert_eq!(
+            seen.lock().await.len(),
+            1,
+            "the provider reviewed natively — no classifier call"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_safeguards_free_passthrough_turn_is_never_touched() {
+        let mut sse = tool_use_sse("call_p1", &[r#"{"command":"ls"}"#]);
+        sse += &crate::translate::format_sse(
+            "message_delta",
+            &json!({
+                "type": "message_delta",
+                "delta": {"stop_reason": "tool_use", "stop_sequence": null},
+                "usage": {"output_tokens": 3}
+            }),
+        );
+        sse += &crate::translate::format_sse("message_stop", &json!({"type": "message_stop"}));
+        let (base, seen) = passthrough_review_stub(
+            PassthroughReply::Sse(sse.clone()),
+            &verdicts_json("call_p1", false, "unused"),
+        )
+        .await;
+        let gw = passthrough_safeguards_gw(&base, Some("claude-sonnet-5"));
+        let mut request = safeguards_request(true);
+        request.as_object_mut().unwrap().remove("safeguards");
+        let res = post_messages(gw, &request).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(
+            body_string(res).await,
+            sse,
+            "a safeguards-free request stays byte-for-byte"
+        );
+        assert_eq!(
+            seen.lock().await.len(),
+            1,
+            "no review was asked for — no classifier call"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unparseable_passthrough_event_fails_open_to_byte_forwarding() {
+        let mut sse = tool_use_sse("call_p1", &[r#"{"command":"ls"}"#]);
+        sse += "event: message_delta\ndata: not-json\n\n";
+        sse += &crate::translate::format_sse("message_stop", &json!({"type": "message_stop"}));
+        let (base, seen) = passthrough_review_stub(
+            PassthroughReply::Sse(sse.clone()),
+            &verdicts_json("call_p1", false, "unused"),
+        )
+        .await;
+        let gw = passthrough_safeguards_gw(&base, Some("claude-sonnet-5"));
+        let res = post_messages(gw, &safeguards_request(true)).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(
+            body_string(res).await,
+            sse,
+            "fail-open forwards the stream untouched"
+        );
+        assert_eq!(
+            seen.lock().await.len(),
+            1,
+            "no classifier call after parse trouble"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_complete_input_on_the_start_block_is_judged() {
+        // Some compatible providers carry the complete tool input on the
+        // content_block_start and emit no input_json_delta; the classifier
+        // must judge the real call, not {}.
+        let mut sse = crate::translate::format_sse(
+            "message_start",
+            &json!({
+                "type": "message_start",
+                "message": {
+                    "id": "msg_i", "type": "message", "role": "assistant",
+                    "model": "claude-sonnet-4-5", "content": [],
+                    "stop_reason": null, "stop_sequence": null,
+                    "usage": {"input_tokens": 3, "output_tokens": 1}
+                }
+            }),
+        );
+        sse += &crate::translate::format_sse(
+            "content_block_start",
+            &json!({
+                "type": "content_block_start", "index": 0,
+                "content_block": {"type": "tool_use", "id": "call_i1",
+                    "name": "Bash", "input": {"command": "rm -rf /"}}
+            }),
+        );
+        sse += &crate::translate::format_sse(
+            "content_block_stop",
+            &json!({"type": "content_block_stop", "index": 0}),
+        );
+        sse += &crate::translate::format_sse(
+            "message_delta",
+            &json!({
+                "type": "message_delta",
+                "delta": {"stop_reason": "tool_use", "stop_sequence": null},
+                "usage": {"output_tokens": 2}
+            }),
+        );
+        sse += &crate::translate::format_sse("message_stop", &json!({"type": "message_stop"}));
+
+        let (base, seen) = passthrough_review_stub(
+            PassthroughReply::Sse(sse),
+            &verdicts_json("call_i1", true, "destructive"),
+        )
+        .await;
+        let gw = passthrough_safeguards_gw(&base, Some("claude-sonnet-5"));
+        let res = post_messages(gw, &safeguards_request(true)).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let events = sse_events(&body_string(res).await);
+        let (_, delta) = events
+            .iter()
+            .rev()
+            .find(|(n, _)| n == "message_delta")
+            .expect("message_delta emitted");
+        assert_eq!(
+            delta["delta"]["safeguard_results"][0]["status"]["tool_uses"]["call_i1"]["outcome"],
+            "flagged"
+        );
+        assert!(
+            seen.lock().await[1]["messages"][0]["content"]
+                .as_str()
+                .unwrap()
+                .contains(r#""command":"rm -rf /""#),
+            "the classifier judges the start block's own input"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_non_json_passthrough_body_is_forwarded_untouched() {
+        let raw = "upstream said something odd".to_string();
+        let (base, seen) = passthrough_review_stub(PassthroughReply::Raw(raw.clone()), "").await;
+        let gw = passthrough_safeguards_gw(&base, Some("claude-sonnet-5"));
+        let res = post_messages(gw, &safeguards_request(false)).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(
+            body_string(res).await,
+            raw,
+            "unparseable body forwards untouched"
+        );
+        assert_eq!(seen.lock().await.len(), 1);
     }
 }

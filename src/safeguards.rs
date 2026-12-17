@@ -75,6 +75,15 @@ pub fn pending_tool_uses(response: &Value) -> Vec<(String, Value)> {
     out
 }
 
+/// One pending call as the Anthropic `tool_use` block the classifier judges:
+/// id, name, and the re-joined argument JSON parsed into `input` (fragments
+/// that never formed valid JSON fall back to `{}` — a failed parse must never
+/// fail the agent's turn).
+pub fn tool_use_block(id: &str, name: &str, raw_args: &str) -> Value {
+    let input: Value = serde_json::from_str(raw_args).unwrap_or_else(|_| json!({}));
+    json!({"type": "tool_use", "id": id, "name": name, "input": input})
+}
+
 /// The classifier's Anthropic Messages request.
 ///
 /// Deliberately built from only the parts of the surface that survive every

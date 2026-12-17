@@ -286,10 +286,9 @@ impl StreamConverter {
             .into_iter()
             .filter(|t| !t.server)
             .map(|t| {
-                let input: Value = serde_json::from_str(&t.args).unwrap_or_else(|_| json!({}));
                 (
                     t.id.clone(),
-                    json!({"type": "tool_use", "id": t.id, "name": t.name, "input": input}),
+                    crate::safeguards::tool_use_block(&t.id, &t.name, &t.args),
                 )
             })
             .collect()
